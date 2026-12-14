@@ -1,0 +1,271 @@
+{
+  "startedAt": "2026-11-12T06:31:22.494Z",
+  "runs": [
+    {
+      "cycle": 1,
+      "fetchMs": 148,
+      "fetchAndSqliteMs": 171,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 0,
+        "failed": 0,
+        "rows": 0,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 2,
+      "fetchMs": 98,
+      "fetchAndSqliteMs": 121,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 15,
+        "failed": 0,
+        "rows": 92231,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 3,
+      "fetchMs": 92,
+      "fetchAndSqliteMs": 115,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 55,
+        "failed": 0,
+        "rows": 334580,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 4,
+      "fetchMs": 88,
+      "fetchAndSqliteMs": 114,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 97,
+        "failed": 0,
+        "rows": 528969,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 5,
+      "fetchMs": 100,
+      "fetchAndSqliteMs": 120,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 136,
+        "failed": 0,
+        "rows": 700593,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 6,
+      "fetchMs": 90,
+      "fetchAndSqliteMs": 145,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 181,
+        "failed": 0,
+        "rows": 901771,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 7,
+      "fetchMs": 242,
+      "fetchAndSqliteMs": 269,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 223,
+        "failed": 0,
+        "rows": 1109401,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 8,
+      "fetchMs": 94,
+      "fetchAndSqliteMs": 115,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 263,
+        "failed": 0,
+        "rows": 1237250,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 9,
+      "fetchMs": 90,
+      "fetchAndSqliteMs": 111,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 305,
+        "failed": 0,
+        "rows": 1370303,
+        "through": "20261111"
+      }
+    },
+    {
+      "cycle": 10,
+      "fetchMs": 149,
+      "fetchAndSqliteMs": 171,
+      "bars": 4820,
+      "completeBars": 4599,
+      "integrated": 602,
+      "history": {
+        "enabled": true,
+        "syncing": true,
+        "total": 4327,
+        "ready": 342,
+        "failed": 0,
+        "rows": 1541656,
+        "through": "20261111"
+      }
+    }
+  ],
+  "catalogMs": 455,
+  "symbols": 4327,
+  "history": {
+    "enabled": true,
+    "syncing": false,
+    "total": 4327,
+    "ready": 1824,
+    "failed": 6,
+    "rows": 6669503,
+    "error": "일봉 수집 요청 제한으로 대기 중입니다.",
+    "retryAt": "2026-11-12T07:32:08.748Z",
+    "through": "20261111",
+    "elapsedMs": 50009
+  },
+  "historySample": {
+    "source": "naver",
+    "cacheOnly": true,
+    "servedAt": "2026-11-12T06:32:12.960Z",
+    "units": {
+      "price": "KRW",
+      "volume": "shares",
+      "tradeValue": "KRW"
+    },
+    "status": {
+      "enabled": true,
+      "syncing": false,
+      "total": 4327,
+      "ready": 1824,
+      "failed": 6,
+      "rows": 6669503,
+      "error": "일봉 수집 요청 제한으로 대기 중입니다.",
+      "retryAt": "2026-11-12T07:32:08.748Z",
+      "through": "20261111"
+    },
+    "data": [
+      {
+        "code": "005930",
+        "date": "20261109",
+        "open": 187200,
+        "high": 195400,
+        "low": 183800,
+        "close": 187000,
+        "volume": 19855892,
+        "quality": "normal",
+        "tradeValue": null,
+        "series": "naver-chart",
+        "closeMethod": "provider",
+        "adjustment": "unverified",
+        "provisional": false,
+        "quoteAt": null,
+        "collectedAt": "2026-11-12T06:31:23.177Z"
+      },
+      {
+        "code": "005930",
+        "date": "20261110",
+        "open": 199400,
+        "high": 201500,
+        "low": 196400,
+        "close": 197300,
+        "volume": 15289184,
+        "quality": "normal",
+        "tradeValue": null,
+        "series": "naver-chart",
+        "closeMethod": "provider",
+        "adjustment": "unverified",
+        "provisional": false,
+        "quoteAt": null,
+        "collectedAt": "2026-11-12T06:31:23.177Z"
+      },
+      {
+        "code": "005930",
+        "date": "20261111",
+        "open": 197100,
+        "high": 208500,
+        "low": 196300,
+        "close": 208000,
+        "volume": 16238236,
+        "quality": "normal",
+        "tradeValue": null,
+        "series": "naver-chart",
+        "closeMethod": "provider",
+        "adjustment": "unverified",
+        "provisional": false,
+        "quoteAt": null,
+        "collectedAt": "2026-11-12T06:31:23.177Z"
+      }
+    ],
+    "truncated": true,
+    "coverage": {
+      "checkedThrough": "20261111",
+      "firstDate": "19900103",
+      "lastDate": "20261111"
+    }
+  },
+  "databaseBytes": 280256512,
+  "finishedAt": "2026-11-12T06:32:12.964Z"
+}

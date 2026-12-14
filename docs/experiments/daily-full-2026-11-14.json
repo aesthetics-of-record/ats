@@ -1,0 +1,27 @@
+{
+  "startedAt": "2026-11-14T02:36:59.075Z",
+  "calendarDateKST": "20261114",
+  "history": [
+    {
+      "spacing": 25,
+      "concurrency": 32,
+      "count": 8664,
+      "full": true,
+      "requests": 8664,
+      "peak": 10,
+      "elapsedMs": 216590.67166700002,
+      "rps": 40.00172275803536,
+      "latencyMs": {
+        "median": 25.15037499999744,
+        "p95": 149.40679099999943,
+        "max": 354.3607920000004
+      },
+      "bytes": 2326707757,
+      "rows": 14176420,
+      "errors": [],
+      "halted": false
+    }
+  ],
+  "quotes": [],
+  "finishedAt": "2026-11-14T02:40:36.682Z"
+}

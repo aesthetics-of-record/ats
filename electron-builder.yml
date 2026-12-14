@@ -1,0 +1,35 @@
+appId: io.ats.desktop
+productName: ATS
+directories:
+  output: release
+files:
+  - out/**/*
+  - package.json
+  - "!**/node_modules/@openai/codex/**/*"
+  - "!**/node_modules/@openai/codex-*/**/*"
+afterPack: scripts/verify-agent-packaging.mjs
+asar: true
+extraResources:
+  - from: resources
+    to: trading
+asarUnpack:
+  - node_modules/**/*
+mac:
+  category: public.app-category.finance
+  extendInfo:
+    # Asks macOS to keep notifications on screen until dismissed by default.
+    NSUserNotificationAlertStyle: alert
+  target:
+    - dmg
+    - zip
+win:
+  target:
+    - nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+linux:
+  category: Finance
+  target:
+    - AppImage
+    - deb

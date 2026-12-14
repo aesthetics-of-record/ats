@@ -1,0 +1,25 @@
+{
+  "kind": "mock-provider; measures local scheduling, not live Naver throughput",
+  "results": [
+    {
+      "scenario": "stored-2000ms-without-migration",
+      "calls": 8,
+      "elapsedMs": 14003.113833000001,
+      "ready": 4,
+      "requestStartsMs": [
+        1.841000000000001, 2000.854292, 4000.718917, 6003.869250000001, 8002.47825,
+        10000.488542000001, 12002.252583000001, 14002.254958000001
+      ]
+    },
+    {
+      "scenario": "legacy-parser-state-migrated",
+      "calls": 8,
+      "elapsedMs": 1402.5833750000002,
+      "ready": 4,
+      "requestStartsMs": [
+        9.505874999999996, 201.030791, 400.96637499999997, 601.011125, 800.7855000000001,
+        1000.8583330000001, 1200.6635410000001, 1400.604625
+      ]
+    }
+  ]
+}

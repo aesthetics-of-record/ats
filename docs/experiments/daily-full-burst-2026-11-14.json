@@ -1,0 +1,316 @@
+{
+  "startedAt": "2026-11-14T02:40:55.180Z",
+  "calendarDateKST": "20261114",
+  "history": [
+    {
+      "spacing": 0,
+      "concurrency": 32,
+      "count": 8664,
+      "full": true,
+      "requests": 6723,
+      "peak": 32,
+      "elapsedMs": 17283.315542,
+      "rps": 388.9878642591758,
+      "latencyMs": {
+        "median": 47.04604200000006,
+        "p95": 254.4599589999998,
+        "max": 627.674125
+      },
+      "bytes": 2207645038,
+      "rows": 13449906,
+      "errors": [
+        {
+          "code": "413630",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 89.78154200000063,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417450",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 45.992333999998664,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417500",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 42.91479199999958,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417630",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 42.886875000000146,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417790",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 42.3156659999986,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417840",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 39.80737500000032,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417860",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 38.26416700000118,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417970",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 34.29966599999898,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "417970",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 33.31025000000227,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418250",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 33.28837500000009,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418250",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 30.696374999999534,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418420",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 30.678416999999172,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418420",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 30.26525000000038,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418470",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 28.874250000000757,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418470",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 26.84412499999962,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418550",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 26.826082999999926,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418550",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 25.785416999999143,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418620",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 24.013708000002225,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418620",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 22.93016699999862,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418660",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 21.730708000002778,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418660",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 21.23308299999917,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418670",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 20.127000000000407,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "418670",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 19.305959000001167,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419050",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 17.969208000002254,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419050",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 14.97637499999837,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419080",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 14.210624999999709,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419080",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 13.020832999998674,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419120",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 11.440416999997979,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419120",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 11.372666999999637,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419420",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 9.413875000002008,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419420",
+          "venue": "NXT",
+          "status": 0,
+          "ms": 9.394333000000188,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        },
+        {
+          "code": "419430",
+          "venue": "KRX",
+          "status": 0,
+          "ms": 9.353209000000788,
+          "bytes": 0,
+          "rows": 0,
+          "error": "TypeError: fetch failed"
+        }
+      ],
+      "halted": true
+    }
+  ],
+  "quotes": [],
+  "finishedAt": "2026-11-14T02:41:12.467Z"
+}

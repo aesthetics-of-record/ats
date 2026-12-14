@@ -1,0 +1,46 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@import "./design-tokens.css";
+@import "./artifact-layout.css";
+@custom-variant dark (&:is(.dark *));
+/* Supported generated classes: semantic colors + a bounded, documented layout vocabulary. */
+@source inline("{sm:,md:,lg:,}grid-cols-{1,2,3,4} {sm:,md:,lg:,}flex-{row,col} {p,px,py,pt,pb,pl,pr,m,mx,my,mt,mb,ml,mr,gap,gap-x,gap-y,space-x,space-y}-{0,1,2,3,4,5,6,8,10,12,16,20,24} {w,h,min-w,min-h,max-w,max-h,size}-{0,1,2,3,4,5,6,8,10,12,16,20,24,32,40,48,64,full,screen,auto,fit} text-{xs,sm,base,lg,xl,2xl,3xl,4xl} {bg,text,border}-{background,foreground,card,card-foreground,muted,muted-foreground,primary,primary-foreground,secondary,secondary-foreground,accent,accent-foreground,destructive,border,input,ring,transparent} rounded-{none,sm,md,lg,xl,2xl,full} opacity-{0,25,50,75,100} font-{normal,medium,semibold,bold} shadow-{none,xs,sm,md} {flex,grid,block,inline-block,hidden,relative,absolute,sticky,flex-wrap,flex-1,shrink-0,items-start,items-center,items-end,justify-start,justify-center,justify-end,justify-between,overflow-auto,overflow-hidden,overflow-x-auto,overflow-y-auto,truncate,whitespace-pre-wrap,text-left,text-center,text-right,tabular-nums,border,border-t,border-b,leading-6,leading-relaxed,mx-auto,min-w-0}");
+@font-face {
+  font-family: "Pretendard Variable";
+  font-weight: 45 920;
+  font-style: normal;
+  font-display: swap;
+  src: url("/font.woff2") format("woff2-variations");
+}
+* {
+  border-color: var(--border);
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  padding: 20px;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--foreground);
+  background: var(--background);
+  overflow-wrap: anywhere;
+}
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--foreground) 20%, transparent);
+  background-clip: padding-box;
+}

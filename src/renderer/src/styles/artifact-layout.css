@@ -1,0 +1,12 @@
+.artifact-grid {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+}
+.artifact-grid > * {
+  min-width: 0;
+}
+.artifact-ui {
+  font-size: 14px;
+  line-height: 1.5;
+}

@@ -1,0 +1,8 @@
+{
+  "symbols": 4330,
+  "barsPerCycle": 8660,
+  "cycles": 5,
+  "saveMs": [11.1725, 28.237125000000106, 26.365166000000045, 30.6137090000002, 26.378583000000162],
+  "storedRows": 8660,
+  "syntheticFixture": true
+}

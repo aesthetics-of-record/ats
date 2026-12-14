@@ -1,0 +1,17 @@
+packages:
+  - "."
+
+allowBuilds:
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+
+minimumReleaseAgeExclude:
+  - "@agentclientprotocol/sdk@2.5.0"
+
+saveExact: true
+
+# The ACP JavaScript adapter always receives CODEX_PATH from our managed install.
+# Keep native agent executables out of both the dependency tree and application.
+overrides:
+  "@agentclientprotocol/codex-acp>@openai/codex": "-"

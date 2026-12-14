@@ -1,0 +1,161 @@
+{
+  "startedAt": "2026-11-14T01:53:08.471Z",
+  "calendarDateKST": "20261114",
+  "history": [
+    {
+      "spacing": 200,
+      "concurrency": 8,
+      "count": 80,
+      "full": false,
+      "requests": 80,
+      "peak": 1,
+      "elapsedMs": 15822.527542,
+      "rps": 5.056082208588012,
+      "latencyMs": {
+        "median": 21.725415999999313,
+        "p95": 30.84175000000141,
+        "max": 131.44887500000004
+      },
+      "bytes": 44721,
+      "rows": 220,
+      "errors": [],
+      "halted": false
+    },
+    {
+      "spacing": 100,
+      "concurrency": 16,
+      "count": 80,
+      "full": false,
+      "requests": 80,
+      "peak": 1,
+      "elapsedMs": 7925.596917000003,
+      "rps": 10.09387694552117,
+      "latencyMs": {
+        "median": 21.791457999999693,
+        "p95": 32.884500000000116,
+        "max": 60.47462499999892
+      },
+      "bytes": 47398,
+      "rows": 235,
+      "errors": [],
+      "halted": false
+    },
+    {
+      "spacing": 50,
+      "concurrency": 32,
+      "count": 160,
+      "full": false,
+      "requests": 160,
+      "peak": 2,
+      "elapsedMs": 7968.754375000004,
+      "rps": 20.078420349102544,
+      "latencyMs": {
+        "median": 21.0792079999992,
+        "p95": 28.41045899999881,
+        "max": 61.26075000000128
+      },
+      "bytes": 97285,
+      "rows": 485,
+      "errors": [],
+      "halted": false
+    },
+    {
+      "spacing": 25,
+      "concurrency": 64,
+      "count": 160,
+      "full": false,
+      "requests": 160,
+      "peak": 3,
+      "elapsedMs": 3991.5255409999954,
+      "rps": 40.0849245123245,
+      "latencyMs": {
+        "median": 19.13537499999802,
+        "p95": 34.01279199999408,
+        "max": 88.16470800000388
+      },
+      "bytes": 92285,
+      "rows": 455,
+      "errors": [],
+      "halted": false
+    },
+    {
+      "spacing": 0,
+      "concurrency": 32,
+      "count": 128,
+      "full": false,
+      "requests": 128,
+      "peak": 32,
+      "elapsedMs": 175.82420899999852,
+      "rps": 727.999862635532,
+      "latencyMs": {
+        "median": 21.45733299999847,
+        "p95": 41.24099999999453,
+        "max": 95.88366600000154
+      },
+      "bytes": 74550,
+      "rows": 369,
+      "errors": [],
+      "halted": false
+    },
+    {
+      "spacing": 0,
+      "concurrency": 64,
+      "count": 128,
+      "full": false,
+      "requests": 128,
+      "peak": 64,
+      "elapsedMs": 94.54654200000368,
+      "rps": 1353.8305821908855,
+      "latencyMs": {
+        "median": 41.650000000001455,
+        "p95": 49.18108300000313,
+        "max": 51.168666999998095
+      },
+      "bytes": 74619,
+      "rows": 369,
+      "errors": [],
+      "halted": false
+    },
+    {
+      "spacing": 25,
+      "concurrency": 32,
+      "count": 32,
+      "full": true,
+      "requests": 32,
+      "peak": 4,
+      "elapsedMs": 817.5360000000001,
+      "rps": 39.14200720212932,
+      "latencyMs": {
+        "median": 24.31216599999607,
+        "p95": 144.7039169999989,
+        "max": 234.08779200000572
+      },
+      "bytes": 12447653,
+      "rows": 75807,
+      "errors": [],
+      "halted": false
+    }
+  ],
+  "quotes": [
+    {
+      "cycle": 1,
+      "requestedSymbols": 4330,
+      "receivedSymbols": 4130,
+      "calls": 44,
+      "peak": 16,
+      "elapsedMs": 315.393041000003,
+      "providerIntervals": [70000],
+      "bars": 4610,
+      "completeOHLCVAndValue": 4352,
+      "krx": 4031,
+      "integrated": 579,
+      "dates": ["20261113"],
+      "todayBars": 0,
+      "errors": [
+        "시세 응답의 종목 수가 일치하지 않습니다.",
+        "시세 응답의 종목 수가 일치하지 않습니다."
+      ]
+    }
+  ],
+  "finishedAt": "2026-11-14T01:53:52.614Z"
+}
