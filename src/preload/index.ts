@@ -66,6 +66,7 @@ const desktop: DesktopAPI = {
   getTradingState: (symbol) => ipcRenderer.invoke(IPC_CHANNELS.brokerTrading, symbol),
   submitOrder: (order) => ipcRenderer.invoke(IPC_CHANNELS.brokerOrder, order),
   submitApiOrder: (order) => ipcRenderer.invoke(IPC_CHANNELS.brokerApiOrder, order),
+  getRationaleHistory: (symbol) => ipcRenderer.invoke(IPC_CHANNELS.rationaleHistory, symbol),
   getWatchState: () => ipcRenderer.invoke(IPC_CHANNELS.watchState),
   manageWatch: (command) => ipcRenderer.invoke(IPC_CHANNELS.watchCommand, command),
   onWatchState: (listener) => {

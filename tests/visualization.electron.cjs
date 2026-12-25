@@ -119,11 +119,17 @@ app
     )
     room.messages[0].text = `[뉴스 원문](http://127.0.0.1:${port}/one)\n\n삼성전자 시세입니다.\n\n${room.messages[0].text}`
     docs.attach(protocol, join(root, 'out/artifact'))
+    const limitsOnly = process.env.ATS_LIMITS_ONLY === '1'
+    const backgroundReady =
+      process.env.ATS_READY_ONLY === '1' && process.env.ATS_EMULATE_FOCUS === '1'
     const win = new BrowserWindow({
       width: 1440,
       height: 960,
-      show: true,
+      show: !limitsOnly && !backgroundReady,
       webPreferences: {
+        // Other windows can cover this fixture during the alert tests. Keep CSS transitions
+        // and frame callbacks running so a captured page matches the just-updated DOM.
+        backgroundThrottling: false,
         preload: join(root, 'out/preload/index.cjs'),
         contextIsolation: true,
         nodeIntegration: false,
@@ -134,14 +140,18 @@ app
     // unfocused page fires no focus events. Emulated focus keeps the keyboard-focus steps running.
     let emulatedFocus = false
     async function focusWindow() {
-      win.focus()
-      if (win.isFocused() || emulatedFocus) return
+      if (emulatedFocus) return
+      // Keep the fixture focused for the whole run when a foreground app can take focus back.
+      if (process.env.ATS_EMULATE_FOCUS !== '1') {
+        win.focus()
+        if (win.isFocused()) return
+      }
       if (!win.webContents.debugger.isAttached()) win.webContents.debugger.attach('1.3')
       await win.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {
         enabled: true,
       })
       emulatedFocus = true
-      console.log('The window could not take focus (locked screen?); emulating page focus.')
+      console.log('Emulating page focus for the visualization fixture.')
     }
     const browser = new ChatBrowser(win)
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
@@ -381,11 +391,16 @@ app
         data: query?.apiId === 'ka10054' ? { motn_stk: [] } : bookData,
         fetchedAt: new Date().toISOString(),
       }))
+    let extraHoldings = []
+    const limitAssets = 9_200_000
+    let orderAssets = limitAssets
+    let orderDeposit = 7_190_000
+    let holdingsAge = 0
     ipcMain.handle('account:snapshot', () => ({
       day: '20261111',
       summary: {
-        assets: 10_000_000,
-        deposit: 2_000_000,
+        assets: orderAssets,
+        deposit: orderDeposit,
         purchase: 2_000_000,
         evaluation: 2_010_000,
         profit: 10_000,
@@ -414,8 +429,9 @@ app
           returnRate: -4.76,
           weight: 15,
         },
+        ...extraHoldings,
       ],
-      updated: { holdings: new Date().toISOString() },
+      updated: { holdings: new Date(Date.now() - holdingsAge).toISOString() },
       errors: {},
     }))
     ipcMain.handle('broker:trading', (_event, symbol) => ({
@@ -435,11 +451,19 @@ app
         },
       ],
       errors: {},
-      buyLimit: { enabled: true, percent: 25, assets: '10000000', maxAmount: '2500000' },
+      buyLimit: {
+        enabled: tradingSettings.pyramiding.enabled,
+        percent: tradingSettings.pyramiding.maxBuyPercent,
+        // The order cap and holdings refresh independently.
+        assets: String(limitAssets),
+        maxAmount: String(
+          Math.floor((tradingSettings.pyramiding.maxBuyPercent * limitAssets) / 100),
+        ),
+      },
     }))
     let tradingSettings = {
       revision: 1,
-      pyramiding: { enabled: true, maxBuyPercent: 25 },
+      pyramiding: { enabled: true, maxBuyPercent: 12 },
       confirmOrders: true,
       symbols: { buy: 'any', sell: 'any' },
       buyWindow: { enabled: false, start: '09:00', end: '15:20' },
@@ -580,8 +604,16 @@ app
           }
       return { code, series, available, bars }
     })
+    const rationaleLog = []
+    ipcMain.handle('watch:rationale-history', (_event, symbol) =>
+      rationaleLog.filter((row) => row.symbol === symbol),
+    )
     ipcMain.handle('watch:state', () => watchState)
     ipcMain.handle('watch:command', (event, command) => {
+      if (command.type === 'reorder')
+        modules.reorderWatchStocks(watchState.stocks, modules.parseWatchCommand(command))
+      if (command.type === 'buy-limits' || command.tier === 'ready')
+        modules.parseWatchCommand(command)
       watchCommands.push(command)
       const stamp = '2026-11-11T01:01:00.000Z'
       const tier = command.tier ?? 'watch'
@@ -607,20 +639,54 @@ app
             addedAt: stamp,
             comment: '',
             tier,
-            ...(tier === 'ready' ? { readyAt: stamp } : {}),
+            ...(tier === 'ready'
+              ? {
+                  readyAt: stamp,
+                  buyLimits: command.buyLimits,
+                  signalConditions: command.signalConditions,
+                }
+              : {}),
           },
         ]
       if (command.type === 'move')
         watchState.stocks = watchState.stocks.map((item) =>
           item.symbol === command.symbol
-            ? { ...item, tier, readyAt: tier === 'ready' ? stamp : undefined }
+            ? {
+                ...item,
+                tier,
+                listPosition: undefined,
+                readyAt: tier === 'ready' ? stamp : undefined,
+                buyLimits: command.buyLimits,
+                signalConditions: command.signalConditions,
+              }
             : item,
+        )
+      if (command.type === 'rationale') {
+        const rationale = {
+          ...modules.parseWatchCommand(command),
+          id: rationaleLog.length + 1,
+          savedAt: new Date().toISOString(),
+        }
+        rationaleLog.unshift(rationale)
+        watchState.stocks = watchState.stocks.map((item) =>
+          item.symbol === command.symbol ? { ...item, rationale } : item,
+        )
+      }
+      if (command.type === 'signal-conditions')
+        watchState.stocks = watchState.stocks.map((item) =>
+          item.symbol === command.symbol ? { ...item, signalConditions: command.conditions } : item,
+        )
+      if (command.type === 'buy-limits')
+        watchState.stocks = watchState.stocks.map((item) =>
+          command.limits[item.symbol] ? { ...item, buyLimits: command.limits[item.symbol] } : item,
         )
       if (command.type === 'reset-ready') {
         watchState.stocks = watchState.stocks.map((item) => ({
           ...item,
           tier: 'watch',
           readyAt: undefined,
+          buyLimits: undefined,
+          signalConditions: undefined,
         }))
         // Like the service: nothing on the ready list means nothing is being watched.
         readyState = { ...readyState, monitor: { ...readyState.monitor, watching: false } }
@@ -646,6 +712,13 @@ app
     ipcMain.handle('watch:market-state', () => ({
       revision: 1,
       peaks: {
+        '086520': {
+          value: 7_800_000_000,
+          time: readyDay + samplePeakTime,
+          size: 3,
+          checkedAt: now,
+        },
+        196170: { value: 2_500_000_000, time: readyDay + samplePeakTime, size: 3, checkedAt: now },
         '005930': { value: 1_234_000_000, time: '202611110903', size: 3, checkedAt: '' },
         '000660': { value: 56_000_000_000, time: '202611111057', size: 3, checkedAt: '' },
       },
@@ -660,9 +733,22 @@ app
         },
       },
       stats: {
+        ...Object.fromEntries(
+          ['086520', '196170', '000660'].map((code) => [
+            code,
+            {
+              code,
+              computedAt: new Date().toISOString(),
+              state: 'ready',
+              includesToday: true,
+              maxVolume3y: { volume: 1_000_000, date: kstDay(Date.now() - 760 * 86400_000) },
+              allTimeHigh: { price: 200000, date: '20210111' },
+            },
+          ]),
+        ),
         '005930': {
           code: '005930',
-          computedAt: '2026-11-11T06:49:00.000Z',
+          computedAt: new Date().toISOString(),
           state: 'ready',
           includesToday: true,
           allTimeHigh: { price: 380000, date: '20260619' },
@@ -716,10 +802,30 @@ app
         code,
         name: code,
         market: 'KOSPI',
-        price: 100000 + index * 1000,
-        change: 1000,
-        ratio: index % 2 ? -1.25 : 2.5,
-        tradeValue: index % 2 ? 9_000_000_000 : 1_200_000_000,
+        price: code === '005930' ? 101000 : 100000 + index * 1000,
+        change: code === '005930' ? 2000 : 1000,
+        ratio: code === '005930' ? 2.02 : index % 2 ? -1.25 : 2.5,
+        marketCap: code === '005930' ? 351_230_000_000_000 : undefined,
+        fundamentals: code === '005930' ? { per: 12.34, pbr: 1.2 } : undefined,
+        quoteAt: new Date().toISOString(),
+        collectedAt: new Date().toISOString(),
+        volume:
+          code === '086520'
+            ? 520_000
+            : code === '196170'
+              ? 260_000
+              : code === '005930'
+                ? 20357055
+                : 12000,
+        volumeBasis: 'KRX_NXT',
+        tradeValue:
+          code === '086520'
+            ? 130_000_000_000
+            : code === '196170'
+              ? 65_000_000_000
+              : code === '005930'
+                ? 9_000_000_000
+                : 1_200_000_000,
       })),
       missing: [],
       ambiguous: [],
@@ -779,6 +885,7 @@ app
     const kstDay = (time = Date.now()) =>
       new Date(time + 9 * 3600_000).toISOString().slice(0, 10).replaceAll('-', '')
     const readyDay = kstDay()
+    const samplePeakTime = new Date(Date.now() + 9 * 3600_000).getUTCHours() >= 10 ? '0915' : '0000'
     /** Stocks whose history has a limit-up day on 1,150억, about six weeks ago. */
     const readyHot = new Set(['086520', '196170', '000660'])
     const readyHistory = (code) => {
@@ -943,10 +1050,74 @@ app
     // ---- Alerts: the real center and stack window; system notifications and the network are fakes ----
     const alertShows = []
     const alertRequests = []
+    // Slack Web API calls of the chart bot (auth, upload tickets, uploads, shares).
+    const slackApi = []
+    // The real chart pipeline: fixture daily and minute bars, drawn by the offscreen renderer.
+    const chartRenderer = new modules.ChartRenderer()
+    const fixtureDays = (() => {
+      const bars = []
+      let close = 80_000
+      for (let index = 0; index < 900; index++) {
+        const date = new Date(Date.UTC(2023, 0, 2) + index * 86_400_000 * 1.4)
+        const next = Math.max(20_000, Math.round(close * (1 + Math.sin(index / 9) * 0.02 + 0.002)))
+        bars.push({
+          code: '086520',
+          date: date.toISOString().slice(0, 10).replaceAll('-', ''),
+          open: close,
+          high: Math.max(close, next) + 500,
+          low: Math.min(close, next) - 500,
+          close: next,
+          volume: 200_000 + ((index * 7919) % 900_000),
+          tradeValue: null,
+          series: 'KRX_NXT',
+        })
+        close = next
+      }
+      return bars
+    })()
+    const snapshots = new modules.StockSnapshots({
+      daily: {
+        query: async (query) => ({ data: query.kind === 'history' ? fixtureDays : [] }),
+      },
+      quote: () => undefined,
+      minutes: (_code, day) =>
+        Array.from({ length: 120 }, (_, index) => {
+          const minutes = 9 * 60 + index
+          const price = 100_000 + Math.round(Math.sin(index / 7) * 1500)
+          return {
+            time: `${day}${String(Math.floor(minutes / 60)).padStart(2, '0')}${String(minutes % 60).padStart(2, '0')}00`,
+            open: price - 100,
+            high: price + 200,
+            low: price - 200,
+            close: price,
+            volume: 1000 + ((index * 389) % 9000),
+            complete: true,
+          }
+        }),
+      render: (svg) => chartRenderer.render(svg),
+    })
+    const slackAnswer = (url) => {
+      if (url.endsWith('/auth.test'))
+        return Response.json(
+          { ok: true, user: 'ats', team: '내 워크스페이스' },
+          { headers: { 'x-oauth-scopes': 'files:write' } },
+        )
+      if (url.endsWith('/files.getUploadURLExternal'))
+        return Response.json({
+          ok: true,
+          upload_url: `https://files.slack.com/upload/v1/ticket${slackApi.length}`,
+          file_id: `F${slackApi.length}`,
+        })
+      if (url.endsWith('/files.completeUploadExternal')) return Response.json({ ok: true })
+      return new Response('OK')
+    }
     const alertWindow = new modules.AlertWindow({
       preload: join(root, 'out/preload/index.cjs'),
-      load: (window) =>
-        void window.loadFile(join(root, 'out/renderer/index.html'), { hash: 'alerts' }),
+      load: (window) => {
+        // Isolate fixture acknowledgements from real clicks while running behind the user's app.
+        if (backgroundReady) window.setIgnoreMouseEvents(true)
+        void window.loadFile(join(root, 'out/renderer/index.html'), { hash: 'alerts' })
+      },
       anchor: () => win,
     })
     const alertCenter = new modules.AlertCenter({
@@ -974,12 +1145,26 @@ app
           win.webContents.send('alerts:open', item.target ?? { type: 'alerts' })
       },
       fetcher: async (url, init) => {
+        const address = String(url)
+        if (
+          address.startsWith('https://slack.com/api/') ||
+          address.startsWith('https://files.slack.com/')
+        ) {
+          slackApi.push({
+            url: address,
+            params: init?.body instanceof URLSearchParams ? init.body : undefined,
+            file: init?.body instanceof FormData ? init.body.get('file') : undefined,
+          })
+          return slackAnswer(address)
+        }
         alertRequests.push({
-          url: String(url),
+          url: address,
           body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
         })
         return new Response('ok')
       },
+      snapshot: (symbol, name) => snapshots.take(symbol, name),
+      sample: () => ({ symbol: '086520', name: '에코프로' }),
       changed: (state) => {
         if (!win.isDestroyed()) win.webContents.send('alerts:changed', state)
         alertWindow.send('alerts:changed', state)
@@ -1016,6 +1201,9 @@ app
       for (let attempt = 0; ; attempt++) {
         await sleep(100 + attempt * 200)
         try {
+          await js(
+            'new Promise(resolve => {requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)));setTimeout(() => resolve(false), 500)})',
+          )
           writeFileSync(
             join(directory, `${name}.png`),
             (await win.webContents.capturePage()).toPNG(),
@@ -1111,7 +1299,7 @@ app
         confirmOrders: true,
         symbols: { buy: 'any', sell: 'any' },
         buyWindow: { enabled: false, start: '09:00', end: '15:20' },
-        forceSell: { enabled: false },
+        forceSell: { enabled: true },
       }
       watchCommands.length = 0
       const text = (selector) =>
@@ -1137,6 +1325,80 @@ app
         js(
           `(()=>{const e=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new FocusEvent('focusout',{bubbles:true}))})()`,
         )
+      const limits = { yearPercent: 50, peakEok: 30 }
+      const fillLimits = async (name) => {
+        const submit = '[role="dialog"] button[type="submit"]'
+        await until(() => has(submit), 'daily buy thresholds dialog')
+        assert.equal(await js(`document.querySelector('${submit}').disabled`), true)
+        if (name === '알테오젠') {
+          const toggle = '[role="switch"][aria-label="알테오젠 당일 매수 조건 사용"]'
+          await click(toggle)
+          await until(
+            () => js(`!document.querySelector('${submit}').disabled`),
+            'registration can explicitly opt out without thresholds',
+          )
+          await click(submit)
+          await until(() => has('.signal-editor'), 'opt-out still requires signal settings')
+          assert.ok((await text('[role="dialog"]')).includes('당일 매수 조건이 꺼져'))
+          await clickText('[role="dialog"] button', '이전')
+          await until(() => has(toggle), 'back to opt-out')
+          await click(toggle)
+          await until(
+            () => js(`document.querySelector('${submit}').disabled`),
+            'enabling again requires both fields',
+          )
+        }
+        await fill(`input[aria-label="${name} 3년 최고 거래량 대비 최소값(%)"]`, '50')
+        assert.equal(await js(`document.querySelector('${submit}').disabled`), true)
+        await fill(`input[aria-label="${name} 3분봉 최고 최소값(억 원)"]`, '30')
+        await until(() => js(`!document.querySelector('${submit}').disabled`), 'both limits set')
+        if (name === '알테오젠') await shot('ready-register')
+        const before = watchCommands.length
+        await click(submit)
+        const multiple = 'input[aria-label="거래량 배수"]'
+        await until(() => has(multiple), 'confirmation of per-stock signal conditions')
+        assert.equal(watchCommands.length, before)
+        if (name === '알테오젠') {
+          assert.deepEqual(
+            await js(
+              `[...document.querySelectorAll('.signal-editor input[type=number]')].map(e=>e.valueAsNumber)`,
+            ),
+            [20, 4, 20, 3, 50, 1, 4, 10, 12],
+          )
+          assert.equal(
+            await js(
+              `document.querySelectorAll('.signal-editor [role="switch"][aria-checked="true"]').length`,
+            ),
+            4,
+          )
+          await shot('ready-register-signals')
+          await js(`document.documentElement.classList.add('dark')`)
+          await shot('ready-register-signals-dark')
+          await js(`document.documentElement.classList.remove('dark')`)
+          await fill(multiple, '')
+          await until(
+            () => has('[role="dialog"] footer [role="alert"]'),
+            'missing signal threshold',
+          )
+          assert.equal(
+            await js(
+              `[...document.querySelectorAll('[role="dialog"] button')].find(e=>e.textContent.includes('확인 후 등록')).disabled`,
+            ),
+            true,
+          )
+          await fill(multiple, '6')
+          await clickText('[role="dialog"] button', '이전')
+          await until(() => has(submit), 'back to the daily thresholds')
+          assert.equal(await js(`document.querySelector('${submit}').disabled`), false)
+          await click(submit)
+          await until(() => has(multiple), 'return to signal conditions')
+          assert.equal(await js(`document.querySelector('${multiple}').value`), '6')
+          await clickText('[role="dialog"] button', '기본값')
+          assert.equal(watchCommands.length, before)
+        }
+        await clickText('[role="dialog"] button', '확인 후 등록')
+        await until(async () => !(await has(multiple)), 'registration done')
+      }
       const stack = () =>
         BrowserWindow.getAllWindows().find(
           (window) => alertWindow.owns(window) && window.isVisible(),
@@ -1150,6 +1412,7 @@ app
         )
       }
 
+      if (backgroundReady) await focusWindow()
       win.setSize(1280, 900)
       await win.loadFile(join(root, 'out/renderer/index.html'))
       // The app writes its layout to storage after it mounts; set ours once that has happened.
@@ -1168,28 +1431,107 @@ app
       await until(async () => (await text(readyTable)).includes('에코프로'), 'ready tab by default')
       assert.equal(await tabCounts(), '준비된 종목 1|관찰종목 2|후보군 3|세계 시장')
       const status = await text('[aria-label="준비된 종목 상태"]')
-      for (const part of [
-        '감시 중',
-        '10초마다 · 1종목',
-        '주기 분석 꺼짐',
-        '준비된 종목만 매수하도록 변경',
-      ])
-        assert.ok(status.includes(part), `ready status: ${part} / ${status}`)
+      for (const part of ['설정 필요', '매수 충족', '모든 종목'])
+        assert.ok(status.includes(part), status)
       const panel = await text('main[aria-label="관심종목"]')
-      for (const part of [
-        '최근 1년 상한가 1회 이상',
-        '최근 1년 일 거래대금 1,000억 이상 1회 이상',
-        '오늘의 특이점',
-        '3분 동안 +3.40% 급등',
-      ])
-        assert.ok(panel.includes(part), `ready tab: ${part}`)
+      assert.ok(!panel.includes('최근 1년 상한가 1회 이상'))
+      assert.ok(panel.includes('오늘의 특이점'))
+      assert.ok(panel.includes('3분 동안 +3.40% 급등'))
+      assert.equal(
+        await js(`document.querySelector('details[aria-label="오늘의 특이점"]').open`),
+        false,
+      )
+      await until(
+        async () => (await text(readyTable)).includes('(52%)'),
+        'ready daily volume ratio',
+      )
+      assert.ok(!(await text(readyTable)).includes('AI 판단'))
       const readyRow = await text(`${readyTable} tbody tr`)
-      for (const part of ['에코프로', '매수 관심', '88', '거래량 급증', '10:20'])
+      assert.ok(!readyRow.includes('매수 관심'))
+      for (const part of ['에코프로', '1,300억', '(52%)', '거래량 급증', '10:20'])
         assert.ok(readyRow.includes(part), `ready row: ${part} / ${readyRow}`)
+      const rule =
+        '명분이 없는 종목은, 연속적인 파동이 나오지 않는다.\n그것은 매매할 대상이 아니다.'
+      const ruleNote = '[role="note"][aria-label="꼭 지켜야 할 매매 원칙"]'
+      const ruleText = (scope) => js(`document.querySelector('${scope} ${ruleNote}')?.innerText`)
+      assert.equal(await ruleText('main[aria-label="관심종목"]'), rule)
+      // Outside the scrolling panel, so a long list never hides it.
+      assert.equal(await has(`[role="tabpanel"] ${ruleNote}`), false)
       await shot('ready-tab')
+      async function selectByCell(table, symbol, column) {
+        const before = widgetCommands.length
+        await js(
+          `document.querySelector('${table} tbody tr[data-symbol="${symbol}"]').cells[${column}].click()`,
+        )
+        await until(() => has('[aria-label="시장 위젯 닫기"]'), 'row opens sidebar')
+        assert.equal(widgetCommands.length, before + 1)
+        assert.equal(widgetCommands.at(-1).symbol, symbol)
+        assert.equal(widgetCommands.at(-1).type, 'select')
+        await until(
+          () =>
+            has(`[aria-label="관심종목 요약"] tr[data-symbol="${symbol}"][aria-selected="true"]`),
+          'sidebar selects the clicked symbol',
+        )
+        await shot(`selected-by-cell-${symbol}`)
+        await click('[aria-label="시장 위젯 닫기"]')
+        await until(async () => !(await has('[aria-label="시장 위젯 닫기"]')), 'sidebar closed')
+      }
+      await selectByCell(readyTable, '086520', 3)
+      const rationaleButton = '[aria-label="에코프로 오늘의 명분"]'
+      const note = '오늘 신규 공급계약 공시로 추가 매출이 발생할 수 있음'
+      const writeRationale = (value) =>
+        js(
+          `(()=>{const e=document.querySelector('#ready-rationale');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`,
+        )
+      const cannotSave = () =>
+        js(
+          `[...document.querySelectorAll('[role=dialog] button')].find(e=>e.textContent==='명분 저장').disabled`,
+        )
+      const beforeRationale = widgetCommands.length
+      await click(rationaleButton)
+      await until(() => has('#ready-rationale'), 'rationale opens')
+      await writeRationale(note)
+      assert.ok(await cannotSave())
+      await clickText('[role=dialog] button', 'O · 명분 있음')
+      await writeRationale(`${'가'.repeat(14)}   `)
+      assert.ok(await cannotSave())
+      await writeRationale(note)
+      assert.ok(!(await cannotSave()))
+      assert.equal(await ruleText('[role="dialog"]'), rule)
+      await shot('rationale-entry')
+      await clickText('[role=dialog] button', '명분 저장')
+      await until(async () => (await text(rationaleButton)) === 'O', 'approved rationale')
+      await click(rationaleButton)
+      await clickText('[role=dialog] button', 'X · 명분 없음')
+      await writeRationale('공시를 다시 보니 지난 계약의 금액 정정으로 확인')
+      await clickText('[role=dialog] button', '명분 저장')
+      await until(async () => (await text(rationaleButton)) === 'X', 'declined rationale')
+      await click(rationaleButton)
+      await click('[role=dialog] details summary')
+      await until(
+        async () => (await text('[role=dialog] details')).includes(note),
+        'previous rationale retained',
+      )
+      await shot('rationale-history')
+      await click('[role=dialog] button[aria-label="닫기"]')
+      assert.equal(widgetCommands.length, beforeRationale)
+      assert.equal(rationaleLog.length, 2)
+      const beforeSignalButton = widgetCommands.length
+
+      // Merely inspecting the presets, including from a stock detail, never activates them.
+      const commandsBeforeView = watchCommands.length
+      await js(
+        `[...document.querySelectorAll('[aria-label="에코프로 특이점 감지 설정"]')].find(b=>b.getClientRects().length).click()`,
+      )
+      await until(() => has('.signal-editor'), 'quick signal setup')
+      assert.equal(widgetCommands.length, beforeSignalButton)
+      await fill('input[aria-label="거래량 배수"]', '11')
+      await click('[aria-label="특이점 감지 닫기"]')
+      await until(async () => !(await has('.signal-editor')), 'dismiss unsaved profile')
+      assert.equal(watchCommands.length, commandsBeforeView)
 
       // One click makes the ready list the only thing that can be bought, after a confirmation.
-      await clickText('[aria-label="준비된 종목 상태"] button', '준비된 종목만 매수하도록 변경')
+      await click('[aria-label="준비된 종목만 매수하도록 변경"]')
       await until(
         async () =>
           (await text('[role="alertdialog"]')).includes('준비된 종목만 매수하도록 바꿀까요?'),
@@ -1201,8 +1543,8 @@ app
       await until(() => Promise.resolve(tradingSettings.symbols.buy === 'ready'), 'buy scope saved')
       assert.equal(tradingSettings.symbols.sell, 'any')
       await until(
-        async () => (await text('[aria-label="준비된 종목 상태"]')).includes('준비된 종목만'),
-        'buy scope tile',
+        async () => !(await has('[aria-label="준비된 종목만 매수하도록 변경"]')),
+        'scope shortcut hidden after switch',
       )
       assert.equal(
         (await text('[aria-label="준비된 종목 상태"]')).includes('준비된 종목만 매수하도록 변경'),
@@ -1211,9 +1553,9 @@ app
 
       // Analysing all ready stocks now.
       await clickText('[aria-label="준비된 종목 상태"] button', '전체 분석')
-      await until(() => has(`${readyTable} [aria-label="분석 중"]`), 'analysis running')
+      await until(() => has('[aria-label="분석 취소"]'), 'analysis running')
       assert.ok((await text('[aria-label="준비된 종목 상태"]')).includes('분석 취소'))
-      await until(async () => !(await has(`${readyTable} [aria-label="분석 중"]`)), 'analysis done')
+      await until(async () => !(await has('[aria-label="분석 취소"]')), 'analysis done')
       assert.deepEqual(readyCommands.at(-1), { type: 'analyze' })
 
       // The details dialog shows the analysis, today's anomalies and how the rules were met.
@@ -1232,6 +1574,23 @@ app
       ])
         assert.ok(detail.includes(part), `ready details: ${part}`)
       await shot('ready-detail')
+      const beforeDetailsEdit = watchCommands.length
+      await js(
+        `[...document.querySelectorAll('[role="dialog"] button')].find(b=>b.textContent.includes('특이점 감지')).click()`,
+      )
+      await until(() => has('.signal-editor'), 'open signals from stock details')
+      assert.equal(await js(`document.querySelector('[aria-label="거래량 배수"]').value`), '4')
+      assert.ok(
+        await js(
+          `(()=>{const button=document.querySelector('[aria-label="특이점 감지 닫기"]'); const rect=button.getBoundingClientRect(); return button.contains(document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2))})()`,
+        ),
+      )
+      await click('[aria-label="특이점 감지 닫기"]')
+      await until(
+        () => has('[role="dialog"] section[aria-label="AI 분석"]'),
+        'underlying detail remains open',
+      )
+      assert.equal(watchCommands.length, beforeDetailsEdit)
       await click('[role="dialog"] [aria-label="닫기"]')
       await until(async () => !(await has('[role="dialog"]')), 'ready details closed')
 
@@ -1239,14 +1598,34 @@ app
       await tab('관찰종목')
       const watchList = 'table[aria-label="관찰종목 목록"]'
       await until(async () => (await text(watchList)).includes('알테오젠'), 'watch tab')
+      await until(async () => (await text(watchList)).includes('(26%)'), 'observed volume ratio')
+      await selectByCell(watchList, '196170', 0)
+      const beforeDrag = widgetCommands.length
+      await dragRow(watchList, 0, 1)
+      assert.equal(widgetCommands.length, beforeDrag)
+      await until(
+        () => js(`document.querySelector('${watchList} tbody tr').dataset.symbol==='196170'`),
+        'watch drag',
+      )
+      await choose('관찰종목 정렬', 'name')
+      await until(
+        () => js(`!document.querySelector('${watchList} tbody tr').draggable`),
+        'sorted rows cannot be moved',
+      )
+      await choose('관찰종목 정렬', 'default')
+      await until(
+        () =>
+          js(
+            `document.querySelector('${watchList} tbody tr').dataset.symbol==='196170' && document.querySelector('${watchList} tbody tr').draggable`,
+          ),
+        'manual order survives automatic sorting',
+      )
+      await shot('watch-tab-compact')
       const marks = await js(
         `Object.fromEntries([...document.querySelectorAll('${watchList} tbody tr')].map(r=>[r.querySelector('td button span').textContent,r.querySelector('[aria-label^="등록 조건"]')?.getAttribute('aria-label')]))`,
       )
       assert.deepEqual(marks, { 삼성전자: '등록 조건 미충족', 알테오젠: '등록 조건 충족' })
-      assert.equal(
-        await js(`document.querySelector('[aria-label="삼성전자 관찰종목에 있음"]').disabled`),
-        true,
-      )
+      assert.equal(await has('[aria-label="삼성전자 준비된 종목으로 올리기"]'), true)
       await click('[aria-label="삼성전자 준비된 종목으로 올리기"]')
       await until(
         async () =>
@@ -1260,6 +1639,7 @@ app
       await shot('watch-tab-blocked')
       await click('main[aria-label="관심종목"] [aria-label="알림 닫기"]')
       await click('[aria-label="알테오젠 준비된 종목으로 올리기"]')
+      await fillLimits('알테오젠')
       await until(
         async () => (await tabCounts()).startsWith('준비된 종목 2|관찰종목 1'),
         'promoted',
@@ -1268,6 +1648,8 @@ app
         type: 'move',
         symbol: '196170',
         tier: 'ready',
+        buyLimits: limits,
+        signalConditions: modules.defaultSignalConditions(),
         force: false,
       })
 
@@ -1290,14 +1672,17 @@ app
       )
       await shot('ready-warn-confirm')
       await clickText('[role="alertdialog"] button', '그래도 등록')
+      await fillLimits('삼성전자')
       await until(async () => (await tabCounts()).startsWith('준비된 종목 3|관찰종목 0'), 'forced')
       assert.deepEqual(watchCommands.at(-1), {
         type: 'move',
         symbol: '005930',
         tier: 'ready',
+        buyLimits: limits,
+        signalConditions: modules.defaultSignalConditions(),
         force: true,
       })
-      assert.ok((await text('main[aria-label="관심종목"]')).includes('후보군에서'))
+      assert.deepEqual(watchState.stocks.find((item) => item.symbol === '005930').buyLimits, limits)
 
       // ---- 후보군: straight to either list ----
       await tab('후보군')
@@ -1308,17 +1693,47 @@ app
       )
       assert.equal(await has('[aria-label="삼성전자 관찰종목으로 내리기"]'), true)
       await shot('candidates-tiers')
+      const candidateTable = 'table[aria-label="후보군 목록"]'
+      const beforeCandidateSelect = watchCommands.length
+      const beforeWidgets = widgetCommands.length
+      // A candidate need not be on the watchlist to open in the sidebar.
+      for (const [symbol, cell] of [
+        ['000660', 'td:nth-child(2)'],
+        ['042700', 'td:nth-child(4) span span'],
+        ['005930', 'td:first-child button span'],
+      ]) {
+        await click(`${candidateTable} tr[data-symbol="${symbol}"] ${cell}`)
+        await until(
+          async () =>
+            (await text('[aria-label="시장 위젯 사이드바"] [aria-label="종목 선택"]')).includes(
+              symbol,
+            ),
+          'candidate selects sidebar stock',
+        )
+        assert.equal(widgetCommands.at(-1).symbol, symbol)
+      }
+      assert.equal(widgetCommands.length, beforeWidgets + 3)
+      assert.equal(watchCommands.length, beforeCandidateSelect)
+      await click('[aria-label="시장 위젯 닫기"]')
       await click('[aria-label="한미반도체 관찰종목에 추가"]')
       await until(() => has('[aria-label="한미반도체 관찰종목에 있음"]'), 'candidate observed')
       await click('[aria-label="SK하이닉스 준비된 종목에 추가"]')
+      await fillLimits('SK하이닉스')
       await until(() => has('[aria-label="SK하이닉스 준비된 종목에 있음"]'), 'candidate made ready')
       assert.deepEqual(watchCommands.at(-1), {
         type: 'add',
         symbol: '000660',
         name: 'SK하이닉스',
         tier: 'ready',
+        buyLimits: limits,
+        signalConditions: modules.defaultSignalConditions(),
         force: false,
       })
+      assert.equal(
+        widgetCommands.length,
+        beforeWidgets + 3,
+        'changing candidate tiers leaves the chart alone',
+      )
       assert.equal(await tabCounts(), '준비된 종목 4|관찰종목 1|후보군 3|세계 시장')
 
       // ---- Settings › 준비된 종목 ----
@@ -1373,7 +1788,121 @@ app
       assert.equal(readyCommands.at(-1).rules.conditions.length, 2)
       await until(async () => !(await has('.settings-savebar')), 'save bar gone')
 
-      await clickText('[aria-label="준비된 종목 설정 항목"] button', '특이점 감지')
+      await click('[aria-label="준비된 종목 설정 항목"] [title="설정이 필요한 종목 1개"]')
+      const limitsPanel = 'section[aria-label="종목별 당일 매수 조건"]'
+      await until(async () => (await text(limitsPanel)).includes('현재 52%'), 'daily ratio shown')
+      assert.ok((await text(limitsPanel)).includes('해당 체결분을 자동 매도'))
+      await shot('ready-settings-buy')
+      const inputSearch = 'input[aria-label="당일 매수 조건 종목 검색"]'
+      await fill(inputSearch, '086520')
+      await until(async () => !(await text(limitsPanel)).includes('삼성전자'), 'search by symbol')
+      assert.ok((await text(limitsPanel)).includes('에코프로'))
+      await fill(inputSearch, '')
+      await fill('input[aria-label="에코프로 3년 최고 거래량 대비 최소값(%)"]', '50')
+      await until(() => has('.settings-savebar button:disabled'), 'incomplete pair disables save')
+      await fill('input[aria-label="에코프로 3분봉 최고 최소값(억 원)"]', '30')
+      await fill('input[aria-label="알테오젠 3분봉 최고 최소값(억 원)"]', '25.5')
+      await shot('ready-settings-buy-draft')
+      await clickText('.settings-savebar button', '조건 저장')
+      await until(async () => !(await has('.settings-savebar')), 'buy limits saved')
+      assert.deepEqual(watchCommands.at(-1), {
+        type: 'buy-limits',
+        limits: { '086520': limits, 196170: { ...limits, peakEok: 25.5 } },
+      })
+      const switchBuy = '[role="switch"][aria-label="알테오젠 당일 매수 조건 사용"]'
+      await click(switchBuy)
+      await until(
+        () => has('input[aria-label="알테오젠 3분봉 최고 최소값(억 원)"]:disabled'),
+        'disable only one row',
+      )
+      assert.ok(
+        !(await has('input[aria-label="에코프로 3년 최고 거래량 대비 최소값(%)"]:disabled')),
+      )
+      await clickText('.settings-savebar button', '조건 저장')
+      await until(async () => !(await has('.settings-savebar')), 'opt out saved')
+      assert.deepEqual(watchCommands.at(-1), {
+        type: 'buy-limits',
+        limits: { 196170: { enabled: false, yearPercent: 50, peakEok: 25.5 } },
+      })
+      await shot('ready-buy-toggle')
+      await click(switchBuy)
+      await clickText('.settings-savebar button', '조건 저장')
+      await until(async () => !(await has('.settings-savebar')), 'opt in saved')
+      assert.deepEqual(watchCommands.at(-1), {
+        type: 'buy-limits',
+        limits: { 196170: { yearPercent: 50, peakEok: 25.5 } },
+      })
+      await shot('ready-settings-buy-saved')
+      await js(`document.documentElement.classList.add('dark')`)
+      await shot('ready-settings-buy-dark')
+      await js(`document.documentElement.classList.remove('dark')`)
+      await js(
+        `document.querySelector('section[aria-label="종목별 당일 매수 조건"] button[aria-pressed]:last-child').click()`,
+      )
+      await until(
+        async () => !(await text(limitsPanel)).includes('알테오젠'),
+        'only eligible stocks',
+      )
+      assert.ok((await text(limitsPanel)).includes('에코프로'))
+      async function checkQuickLimits() {
+        await js(
+          `[...document.querySelectorAll('button[aria-label="에코프로 당일 매수 조건 설정"]')].find(e=>e.offsetWidth>0).click()`,
+        )
+        const editYear = 'input[aria-label="에코프로 3년 최고 거래량 대비 최소값(%)"]'
+        await until(
+          () => js(`document.activeElement?.matches('${editYear}')`),
+          'initial focus on the first threshold',
+        )
+        assert.equal(await js(`document.querySelector('${editYear}').value`), '50')
+        const toggleBuy =
+          '[role="dialog"]:has([aria-label="당일 매수 조건 닫기"]) [role="switch"][aria-label="에코프로 당일 매수 조건 사용"]'
+        await click(toggleBuy)
+        await until(() => has(`${editYear}:disabled`), 'quick disable')
+        await shot('ready-quick-off')
+        await click('[role=dialog] button[type=submit]')
+        await until(async () => !(await has(editYear)), 'quick disable saved')
+        assert.deepEqual(watchCommands.at(-1), {
+          type: 'buy-limits',
+          limits: { '086520': { ...limits, enabled: false } },
+        })
+        assert.ok((await text('[aria-label="준비된 종목 상태"]')).includes('조건 꺼짐 1'))
+        await shot('ready-list-off')
+        await click('[aria-label="에코프로 당일 매수 조건 설정"]')
+        await until(() => has(toggleBuy), 'reopen off row')
+        await click(toggleBuy)
+        await until(() => has(`${editYear}:enabled`), 're-enable stored pair')
+        assert.equal(await js(`document.querySelector('${editYear}').value`), '50')
+        await fill(editYear, '0')
+        assert.ok(await has('[role=dialog] button[type=submit]:disabled'))
+        await fill(editYear, '52')
+        await shot('ready-quick-edit')
+        await click('[role=dialog] button[type=submit]')
+        await until(
+          async () => !(await has('[role=dialog] button[type=submit]')),
+          'quick edit saved',
+        )
+        assert.deepEqual(watchCommands.at(-1), {
+          type: 'buy-limits',
+          limits: { '086520': { ...limits, yearPercent: 52 } },
+        })
+      }
+      if (limitsOnly) {
+        await click('[aria-label="설정 닫기"]')
+        await until(
+          async () => (await has(readyTable)) && !(await has(limitsPanel)),
+          'return to ready table',
+        )
+        await focusWindow()
+        await checkQuickLimits()
+        alertWindow.dispose()
+        chartRenderer.dispose()
+        console.log(
+          'PASS: registration, per-stock opt-out, saved settings, re-enabling and quick editing.',
+        )
+        return
+      }
+      // Existing ready stocks never inherit an active global template.
+      await click('[aria-label="준비된 종목 설정 항목"] [title="감지 설정이 필요한 종목 1개"]')
       await until(() => has('#ready-signals-enabled'), 'signal settings')
       const signals = await text('.settings-content')
       for (const part of [
@@ -1381,18 +1910,138 @@ app
         '거래대금 집중',
         '급등락',
         '당일 고가 돌파',
-        '동시호가 봉 제외',
+        '감지 설정 필요',
+        '공통 설정',
       ])
         assert.ok(signals.includes(part), `signal settings: ${part}`)
       await shot('ready-settings-signals')
-      await fill('input[aria-label="거래량 배수"]', '7')
+      const signalList = 'section[aria-label="종목별 특이점 감지 조건"]'
+      const openStock = async (name) => {
+        await click(`[aria-label="${name} 특이점 감지 조건 편집"]`)
+        await until(() => has('input[aria-label="거래량 배수"]'), 'stock signal editor')
+      }
+      await js(`document.querySelector('${signalList} button[aria-pressed]:last-child').click()`)
       await until(
-        () => Promise.resolve(readyCommands.at(-1)?.type === 'signals'),
-        'signal settings saved',
+        async () => !(await text(signalList)).includes('삼성전자'),
+        'only unconfigured signals',
       )
-      assert.equal(readyCommands.at(-1).signals.volumeSpike.multiple, 7)
-      assert.equal(readyCommands.at(-1).signals.valueBurst.amount, 30)
-
+      await openStock('에코프로')
+      assert.ok(
+        await js(
+          `document.querySelector('.signal-editor').closest('[role="dialog"]').textContent.includes('3년 최고 거래량 대비 50% · 3분봉 최고 30억 원')`,
+        ),
+      )
+      const candle = (name) => text(`[aria-label="${name} 봉 방향"] [aria-checked="true"]`)
+      assert.equal(await candle('거래량 급증'), '양봉만')
+      assert.equal(await candle('거래대금 집중'), '양봉만')
+      assert.equal(await candle('당일 고가 돌파'), '모든 봉')
+      assert.equal(await text('[aria-label="등락 방향"] [aria-checked="true"]'), '상승')
+      await fill('input[aria-label="거래량 배수"]', '7')
+      await clickText('[aria-label="거래대금 집중 봉 방향"] button', '모든 봉')
+      await until(async () => (await candle('거래대금 집중')) === '모든 봉', 'any candle shown')
+      assert.equal(await candle('거래량 급증'), '양봉만')
+      await fill('input[aria-label="당일 고가 최소 등락률(%)"]', '8.5')
+      await shot('ready-settings-signals-candle')
+      await js(`document.documentElement.classList.add('dark')`)
+      await shot('ready-settings-signals-dark')
+      await js(`document.documentElement.classList.remove('dark')`)
+      await clickText('[role="dialog"] button', '감지 조건 저장')
+      await until(
+        () => Promise.resolve(watchCommands.at(-1)?.type === 'signal-conditions'),
+        'stock signal profile saved',
+      )
+      const savedSignals = watchCommands.at(-1)
+      const expected = modules.defaultSignalConditions()
+      expected.volumeSpike.multiple = 7
+      expected.valueBurst.bullishOnly = false
+      expected.dayHigh.minRatio = 8.5
+      assert.deepEqual(savedSignals, {
+        type: 'signal-conditions',
+        symbol: '086520',
+        conditions: expected,
+      })
+      assert.deepEqual(
+        watchState.stocks.find((s) => s.symbol === '196170').signalConditions,
+        modules.defaultSignalConditions(),
+      )
+      await until(
+        async () => (await text(signalList)).includes('삼성전자'),
+        'all stocks after final missing settings',
+      )
+      await shot('ready-settings-signals-saved')
+      await openStock('에코프로')
+      assert.equal(await js(`document.querySelector('[aria-label="거래량 배수"]').value`), '7')
+      await click('[aria-label="특이점 감지 닫기"]')
+      // Rehydrate two old entries to check the sequential setup flow.
+      watchState = {
+        ...watchState,
+        revision: watchState.revision + 1,
+        stocks: watchState.stocks.map((item) =>
+          ['005930', '000660'].includes(item.symbol)
+            ? { ...item, signalConditions: undefined }
+            : item,
+        ),
+      }
+      win.webContents.send('watch:changed', watchState)
+      await until(() => has('[title="감지 설정이 필요한 종목 2개"]'), 'two unconfirmed stocks')
+      await openStock('삼성전자')
+      await fill('input[aria-label="거래대금 기준(억원)"]', '85')
+      await click('[aria-label="거래량 급증 감지"]')
+      await clickText('[role="dialog"] button', '저장 후 다음')
+      const firstSaved = watchState.stocks.find((s) => s.symbol === '005930')
+      assert.equal(firstSaved.signalConditions.valueBurst.amount, 85)
+      assert.equal(firstSaved.signalConditions.volumeSpike.enabled, false)
+      assert.equal(watchState.stocks.find((s) => s.symbol === '000660').signalConditions, undefined)
+      await until(
+        () =>
+          js(
+            `document.querySelector('.signal-editor')?.closest('[role="dialog"]')?.textContent.includes('SK하이닉스')`,
+          ),
+        'next missing stock opened',
+      )
+      assert.equal(
+        await js(`document.querySelector('[aria-label="거래대금 기준(억원)"]').value`),
+        '50',
+      )
+      assert.equal(
+        await js(
+          `document.querySelector('[aria-label="거래량 급증 감지"]').getAttribute('aria-checked')`,
+        ),
+        'true',
+      )
+      for (const kind of ['거래량 급증', '거래대금 집중', '급등락', '당일 고가 돌파'])
+        await click(`[aria-label="${kind} 감지"]`)
+      assert.ok((await text('[role="dialog"] footer')).includes('알림이 울리지 않습니다'))
+      await clickText('[role="dialog"] button', '감지 조건 저장')
+      assert.equal(
+        Object.values(watchState.stocks.find((s) => s.symbol === '000660').signalConditions).some(
+          (rule) => rule.enabled,
+        ),
+        false,
+      )
+      await fill('input[aria-label="특이점 감지 종목 검색"]', '005930')
+      await until(
+        async () => !(await text(signalList)).includes('에코프로'),
+        'signal search by stock code',
+      )
+      assert.ok((await text(signalList)).includes('85억'))
+      await fill('input[aria-label="특이점 감지 종목 검색"]', '')
+      await click('#ready-signals-enabled')
+      await until(
+        () => Promise.resolve(readyCommands.at(-1)?.signals?.enabled === false),
+        'global monitor paused',
+      )
+      assert.equal('volumeSpike' in readyCommands.at(-1).signals, false)
+      await click('#ready-signals-enabled')
+      await until(
+        () => Promise.resolve(readyCommands.at(-1)?.signals?.enabled === true),
+        'global monitor resumed',
+      )
+      assert.deepEqual(
+        watchState.stocks.find((s) => s.symbol === '086520').signalConditions,
+        expected,
+      )
+      await shot('ready-settings-signals-custom')
       await clickText('[aria-label="준비된 종목 설정 항목"] button', 'AI 분석')
       await until(() => has('#ready-ai-enabled'), 'analysis settings')
       await shot('ready-settings-ai')
@@ -1478,6 +2127,11 @@ app
           'rgba(0, 0, 0, 0)',
         )
         await sleep(2500)
+        assert.equal(
+          alertCenter.snapshot().unacked,
+          1,
+          'test alert is pending until explicitly confirmed',
+        )
         assert.ok(stack(), 'the sticky alert is still there seconds later')
         await stackShot('sticky-test')
         await stackJs(
@@ -1495,7 +2149,7 @@ app
       )
 
       // Connecting Slack: a wrong URL is refused in plain words, a real one is proven by a greeting.
-      const slackInput = 'input[aria-label^="Slack "]'
+      const slackInput = 'input[aria-label="Slack Webhook URL"]'
       const typeSecret = (value) =>
         js(
           `(()=>{const e=document.querySelector(${JSON.stringify(slackInput)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`,
@@ -1524,6 +2178,60 @@ app
       assert.equal(await has(slackInput), false)
       assert.equal((await text('.settings-content')).includes('SECRET'), false)
       assert.equal(JSON.stringify(alertCenter.snapshot()).includes('SECRET'), false)
+
+      // Charts go with stock alerts; a Slack webhook cannot carry them, so a bot uploads them.
+      assert.equal(
+        await js(
+          `[...document.querySelectorAll('.settings-row')].find(e=>e.textContent.includes('종목 알림에 차트·거래대금 첨부')).querySelector('[role="switch"]').getAttribute('aria-checked')`,
+        ),
+        'true',
+      )
+      assert.ok(
+        (await text('.settings-content')).includes(
+          'Webhook은 이미지를 보낼 수 없어 봇 토큰을 연결하면 차트를 올립니다',
+        ),
+      )
+      const typeInto = (selector, value) =>
+        js(
+          `(()=>{const e=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`,
+        )
+      assert.equal(
+        await js(`document.querySelector('[aria-label="Slack 봇 토큰"]').type`),
+        'password',
+      )
+      await typeInto('[aria-label="Slack 봇 토큰"]', 'xoxb-fake-for-tests-only-SECRETbot')
+      await typeInto('[aria-label="Slack 채널 ID"]', 'c0123456789')
+      await js(`document.querySelector('[aria-label="Slack 채널 ID"]').form.requestSubmit()`)
+      await until(
+        async () => (await text('.settings-content')).includes('채널 C0123456789'),
+        'slack bot connected',
+      )
+      // Connecting posted the sample stock's three charts, drawn for real.
+      const uploads = slackApi.filter((call) => call.url.startsWith('https://files.slack.com/'))
+      assert.equal(uploads.length, 3)
+      for (const upload of uploads) {
+        const bytes = Buffer.from(await upload.file.arrayBuffer())
+        assert.equal(bytes.subarray(1, 4).toString(), 'PNG')
+        writeFileSync(join(directory, `chart-${upload.file.name}`), bytes)
+      }
+      assert.deepEqual(
+        uploads.map((upload) => upload.file.name),
+        ['086520-daily.png', '086520-monthly.png', '086520-3min.png'],
+      )
+      const shared = slackApi.find((call) => call.url.endsWith('/files.completeUploadExternal'))
+      assert.equal(shared.params.get('channel_id'), 'C0123456789')
+      assert.match(shared.params.get('initial_comment'), /차트 첨부가 연결되었습니다/)
+      // The charts carry the sample stock's name, not just its code.
+      const titles = JSON.parse(shared.params.get('files')).map((file) => file.title)
+      assert.deepEqual(titles.slice(0, 2), ['에코프로 일봉 150개', '에코프로 월봉 42개'])
+      assert.match(titles[2], /^에코프로 3분봉 \d\d\.\d\d \(40개\)$/)
+      assert.ok((await text('.settings-content')).includes('@ats · 내 워크스페이스'))
+      assert.equal((await text('.settings-content')).includes('SECRET'), false)
+      assert.equal(JSON.stringify(alertCenter.snapshot()).includes('SECRET'), false)
+      await js(
+        `document.querySelector('[aria-label="Slack로 알림 보내기"]').scrollIntoView({block:'start'})`,
+      )
+      await shot('alert-settings-slack-bot')
       await js(
         `document.querySelector('[aria-label="Slack로 알림 보내기"]').scrollIntoView({block:'center'})`,
       )
@@ -1597,9 +2305,25 @@ app
         'stack window fits its content',
       )
       await stackShot('sticky-stack')
-      // The chat channel got each of them, with the text escaped.
-      await until(() => Promise.resolve(alertRequests.length === 3), 'alerts sent to slack')
-      assert.ok(alertRequests[0].body.text.startsWith('*에코프로 · 거래량 급증 · 급등락*'))
+      // The chat channel got each of them, with the text escaped: the stock alerts with their
+      // charts through the bot, the forced sell (no stock chart) through the webhook.
+      const shares = () =>
+        slackApi.filter((call) => call.url.endsWith('/files.completeUploadExternal')).slice(1)
+      await until(
+        () => Promise.resolve(alertRequests.length === 1 && shares().length === 2),
+        'alerts sent to slack',
+      )
+      assert.ok(alertRequests[0].body.text.startsWith('*강제 매도 · 한미반도체*'))
+      const comments = shares().map((call) => call.params.get('initial_comment'))
+      const signalComment = comments.find((comment) =>
+        comment.startsWith('*에코프로 · 거래량 급증 · 급등락*'),
+      )
+      assert.ok(signalComment, 'signal shared with charts')
+      assert.match(
+        signalComment,
+        /\n\n거래대금 .+ · 1년 최고 대비 .+%\n1년 최고 거래대금 .+\n3분봉 최고 거래대금 /,
+      )
+      assert.ok(comments.some((comment) => comment.startsWith('*알테오젠 · 매수 관심 91점*')))
       assert.equal(alertShows.length, 4)
 
       // "열기" confirms the alert and shows the stock on the ready tab.
@@ -1630,7 +2354,52 @@ app
         ),
         { overflow: 0, inside: true },
       )
-      await shot('ready-tab-narrow')
+      const rowSymbols = () =>
+        js(`[...document.querySelectorAll('${readyTable} tbody tr')].map(row=>row.dataset.symbol)`)
+      const startOrder = await rowSymbols()
+      assert.equal(startOrder.length, 4)
+      await dragRow(readyTable, 0, 1)
+      await until(async () => (await rowSymbols())[0] === startOrder[1], 'ready drag')
+      await until(
+        async () =>
+          (await js(
+            `document.querySelector('[aria-label="관심종목 요약"] tbody tr').dataset.symbol`,
+          )) === startOrder[1],
+        'sidebar reflects ready order',
+      )
+      await dragRow(readyTable, 1, 0)
+      await until(async () => (await rowSymbols())[0] === startOrder[0], 'restore ready order')
+      assert.deepEqual(await rowSymbols(), startOrder)
+      const moveWithKeyboard = (symbol, key) =>
+        js(
+          `document.querySelector('${readyTable} tr[data-symbol="${symbol}"] button').dispatchEvent(new KeyboardEvent('keydown',{altKey:true,bubbles:true,key:'${key}'}))`,
+        )
+      await moveWithKeyboard(startOrder[0], 'ArrowDown')
+      await until(async () => (await rowSymbols())[0] === startOrder[1], 'keyboard down')
+      await moveWithKeyboard(startOrder[0], 'ArrowUp')
+      await until(async () => (await rowSymbols())[0] === startOrder[0], 'keyboard up')
+      await choose('준비된 종목 정렬', 'tradeValue')
+      await until(
+        () => js(`!document.querySelector('${readyTable} tbody tr').draggable`),
+        'disable drag on trade value sort',
+      )
+      await choose('준비된 종목 정렬', 'default')
+      await until(
+        async () => (await rowSymbols()).join() === startOrder.join(),
+        'ready custom order restored',
+      )
+      for (const width of [960, 1150, 1280]) {
+        win.setSize(width, 900)
+        await sleep(200)
+        await shot(width === 1280 ? 'ready-tab-narrow' : `ready-tab-${width}`)
+        assert.ok(
+          await js(
+            `(()=>{const t=document.querySelector('${readyTable}');return t.offsetWidth<=t.parentElement.clientWidth && [...t.tBodies[0].rows].every(r=>r.offsetHeight<=32 && r.cells[0].offsetWidth>30)})()`,
+          ),
+          `one line per ready stock at ${width}`,
+        )
+      }
+      await checkQuickLimits()
       await until(
         async () => (await stackJs(`document.querySelectorAll('.sticky-alert').length`)) === 2,
         'stack shrinks',
@@ -1715,15 +2484,13 @@ app
       )
       assert.deepEqual(watchCommands.at(-1), { type: 'reset-ready' })
       await until(
-        async () =>
-          (await text('section[aria-label="준비된 종목 상태"]')).includes(
-            '준비된 종목을 등록하면 시작합니다',
-          ),
+        async () => (await text('section[aria-label="준비된 종목 상태"]')).includes('대기'),
         'idle monitor on an empty ready list',
       )
       assert.match(await text('main[aria-label="관심종목"]'), /아직 준비된 종목이 없습니다/)
       await shot('ready-tab-empty')
       alertWindow.dispose()
+      chartRenderer.dispose()
       console.log(
         'PASS: ready list tiers and gate, buy scope, analysis, ready settings, alert settings, sticky alert window, channel delivery and alert navigation',
       )
@@ -1732,7 +2499,23 @@ app
     await js(
       `localStorage.setItem('ats:market-open','false');localStorage.setItem('ats:sidebar-open','false');localStorage.setItem('ats:room','fixture');location.reload()`,
     )
-    if (process.env.ATS_READY_ONLY === '1') {
+    const choose = (label, value) =>
+      js(
+        `(()=>{const s=document.querySelector('[aria-label="${label}"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'${value}');s.dispatchEvent(new Event('change',{bubbles:true}))})()`,
+      )
+    const dragRow = (selector, from, to) =>
+      js(`(()=>{
+      const rows=document.querySelectorAll('${selector} tbody tr'), source=rows[${from}], target=rows[${to}]
+      const rect=target.getBoundingClientRect()
+      const dataTransfer=new DataTransfer()
+      const emit=(el,type)=>el.dispatchEvent(new DragEvent(type,{bubbles:true,cancelable:true,dataTransfer,clientY:rect.top+rect.height/2}))
+      if(!source.draggable)throw Error('drag disabled')
+      emit(source,'dragstart')
+      emit(target,'dragover')
+      emit(target,'drop')
+      emit(source,'dragend')
+    })()`)
+    if (limitsOnly || process.env.ATS_READY_ONLY === '1') {
       await readyAndAlerts()
       assert.deepEqual(
         errors.filter(
@@ -1778,9 +2561,27 @@ app
       assert.equal(await js(`document.body.textContent.includes('2026.06. 기준')`), true)
       assert.equal(await js(`!!document.querySelector('[aria-label="조회 거래소"]')`), false)
       await focusWindow()
-      win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' })
-      win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' })
+      if (emulatedFocus) {
+        // Native key events are dropped when macOS can't focus the fixture window. Send
+        // the same Tab keystroke to the emulated page to set keyboard focus visibility.
+        for (const type of ['keyDown', 'keyUp'])
+          await win.webContents.debugger.sendCommand('Input.dispatchKeyEvent', {
+            type,
+            key: 'Tab',
+            code: 'Tab',
+            windowsVirtualKeyCode: 9,
+            nativeVirtualKeyCode: 48,
+          })
+      } else {
+        win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' })
+        win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' })
+      }
       await js(`document.querySelector('[aria-label="추정PER 설명"]').focus()`)
+      assert.equal(
+        await js(`document.activeElement.matches('[aria-label="추정PER 설명"]:focus-visible')`),
+        true,
+        'metric help button receives keyboard focus',
+      )
       await sleep(400)
       await until(
         () =>
@@ -2622,6 +3423,13 @@ app
         ),
       'trade value and 3-minute peak columns',
     )
+    await until(
+      () =>
+        js(
+          `${watchTable}.textContent.includes('(11%)') && ${watchTable}.textContent.includes('-73.4%')`,
+        ),
+      'watchlist volume ratio and drawdown from the all-time high',
+    )
     await shot('watchlist')
     const closeDialog = async (selector) => {
       await click('[role="dialog"] [aria-label="닫기"]')
@@ -2682,10 +3490,6 @@ app
       js(
         `[...document.querySelectorAll('table[aria-label="후보군 목록"] tbody tr')].map(e=>e.querySelector('td button span').textContent).join(',')`,
       )
-    const choose = (label, value) =>
-      js(
-        `(()=>{const s=document.querySelector('[aria-label="${label}"]');Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(s,'${value}');s.dispatchEvent(new Event('change',{bubbles:true}))})()`,
-      )
     assert.equal(await candidateNames(), 'SK하이닉스,삼성전자')
     await choose('후보군 정렬', 'tradeValue')
     await until(
@@ -2745,6 +3549,63 @@ app
       () => Promise.resolve(tradingSettings.buyWindow.enabled === true),
       'buy window saved',
     )
+    const hoursPanel = 'section[aria-label="매수 가능 시간 설정"]'
+    const timeAction = (label) =>
+      js(
+        `[...document.querySelectorAll('${hoursPanel} button')].find(b=>b.textContent.trim()==='${label}').click()`,
+      )
+    const setTime = (index, field, time) =>
+      js(
+        `(()=>{const el=document.querySelector('input[aria-label="매수 가능 ${index}구간 ${field} 시각"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'${time}');el.dispatchEvent(new Event('input',{bubbles:true}))})()`,
+      )
+    await timeAction('시간 추가')
+    await until(
+      () => js(`document.querySelectorAll('${hoursPanel} input[type=time]').length===4`),
+      'new buy period',
+    )
+    await setTime(2, '시작', '15:00')
+    await setTime(2, '끝', '15:30')
+    await until(
+      () => js(`document.querySelector('${hoursPanel}').textContent.includes('겹칩니다')`),
+      'overlap warning',
+    )
+    assert.equal(tradingSettings.buyWindow.additional, undefined)
+    assert.ok(
+      await js(
+        `[...document.querySelectorAll('${hoursPanel} button')].find(b=>b.textContent.trim()==='시간 저장').disabled`,
+      ),
+    )
+    await setTime(1, '끝', '10:30')
+    await timeAction('시간 저장')
+    await until(
+      () => Promise.resolve(tradingSettings.buyWindow.additional?.length === 1),
+      'two windows saved',
+    )
+    assert.deepEqual(tradingSettings.buyWindow, {
+      enabled: true,
+      start: '09:00',
+      end: '10:30',
+      additional: [{ start: '15:00', end: '15:30' }],
+    })
+    await js(`document.querySelector('${hoursPanel}').scrollIntoView({block:'center'})`)
+    await shot('buy-periods')
+    await click('#rule-buy-window')
+    assert.equal(tradingSettings.buyWindow.enabled, false)
+    assert.equal(tradingSettings.buyWindow.additional.length, 1)
+    await click('#rule-buy-window')
+    await click('[aria-label="매수 가능 1구간 삭제"]')
+    await timeAction('취소')
+    await until(
+      () => js(`document.querySelectorAll('${hoursPanel} input[type=time]').length===4`),
+      'cancel deletion',
+    )
+    await click('[aria-label="매수 가능 1구간 삭제"]')
+    await timeAction('시간 저장')
+    await until(
+      () => Promise.resolve(tradingSettings.buyWindow.start === '15:00'),
+      'first interval removed',
+    )
+    assert.deepEqual(tradingSettings.buyWindow, { enabled: true, start: '15:00', end: '15:30' })
     await click('#rule-force-sell')
     await until(
       () => Promise.resolve(tradingSettings.forceSell.enabled === true),
@@ -2891,9 +3752,192 @@ app
         js(
           `(()=>{const t=document.querySelector('section[aria-label="보유종목"]')?.textContent??'';return t.includes('삼성전자')&&t.includes('+0.36%')&&t.includes('-4.76%')})()`,
         ),
-      'holdings under the order book',
+      'holdings beside the order book',
+    )
+    const metrics = () => js(`document.querySelector('[aria-label="종목 주요 지표"]').textContent`)
+    await until(
+      async () => (await metrics()) === '시가총액351.23조PER12.34배PBR1.20배거래대금90억',
+      'inline market cap, PER, PBR and turnover',
+    )
+    const sidebarGeometry = () =>
+      js(`(()=>{
+      const node = label => document.querySelector('[aria-label="'+label+'"]')
+      const rect = label => node(label).getBoundingClientRect()
+      const book=rect('호가'),chart=rect('차트'),held=rect('보유종목'),watch=rect('관심종목 요약')
+      const svg=node('차트').querySelector('svg[role="img"]')?.getBoundingClientRect()
+      return {
+        columns: book.right<=held.left && chart.right<=watch.left && chart.left===book.left && held.left===watch.left,
+        rows:book.top===held.top && book.bottom<=chart.top && held.bottom<=watch.top,
+        fit:!!svg&&svg.bottom<=chart.bottom+1&&svg.bottom<=rect('시장 위젯 사이드바').bottom+1&&svg.right<=chart.right+1,
+        compact:rect('시장 위젯 사이드바').width<=720 && rect('10단 호가').height<=380,
+        overflow:['호가','보유종목','차트','관심종목 요약','종목 주요 지표'].filter(k=>node(k).scrollWidth>node(k).clientWidth+1)
+      }
+    })()`)
+    const verifySidebar = async () => {
+      await until(async () => (await sidebarGeometry()).fit, 'compact plot fitted')
+      assert.deepEqual(await sidebarGeometry(), {
+        columns: true,
+        rows: true,
+        fit: true,
+        compact: true,
+        overflow: [],
+      })
+    }
+    await verifySidebar()
+    await until(
+      () =>
+        js(
+          `(()=>{const t=document.querySelector('[aria-label="관심종목 요약"]').textContent;return t.includes('(11%)') && t.includes('-73.4%')})()`,
+        ),
+      'sidebar daily volume and drawdown',
     )
     await shot('sidebar')
+    await js(`document.documentElement.classList.add('dark')`)
+    await shot('sidebar-dark')
+    win.setSize(960, 720)
+    await sleep(300)
+    await verifySidebar()
+    assert.deepEqual(await js(overflowing), [])
+    await shot('sidebar-short')
+
+    // Smallest supported frame: the left column may scroll, and both lists get separate scroll areas.
+    win.setSize(960, 640)
+    const plainList = watchState
+    const sampleNames = [
+      '한빛소재',
+      '동해정밀',
+      '동진바이오',
+      '미래기술',
+      '에이치케이반도체장비',
+      '강남화학',
+      '서광모터스',
+      '세운산업',
+      '대영금속',
+      '하늘항공',
+      '에코조선',
+      '서림전기',
+      '동양건설',
+      '신세계산업',
+      '한솔물산',
+      '해성전자',
+      '이노바이오',
+      '다원케미칼',
+      '지안해운',
+      '대정기계',
+      '태영제약',
+      '태원산업',
+      '가온건설',
+      '서경증권',
+      '한진통신',
+      '신화로봇',
+      '진성엔지니어링',
+      '가람테크',
+      '태백전력',
+      '금성스틸',
+    ]
+    const sampleStocks = sampleNames.map((name, i) => ({
+      name,
+      symbol: String(880000 + i),
+      tier: [1, 3, 5].includes(i) ? 'ready' : 'watch',
+      addedAt: now,
+      comment: '',
+    }))
+    extraHoldings = sampleStocks.slice(0, 21).map(({ name, symbol }, i) => {
+      const price = 102_000 + i * 1000
+      const quantity = i === 3 ? 1234567 : 3 + ((i * 23) % 98)
+      const average = price + (((i * 11) % 17) - 6) * 500
+      return { name, symbol, quantity, price, average, returnRate: (price / average - 1) * 100 }
+    })
+    watchState = {
+      ...plainList,
+      stocks: [...plainList.stocks, ...sampleStocks],
+      revision: plainList.revision + 1,
+    }
+    win.webContents.send('watch:changed', watchState)
+    await until(
+      () =>
+        js(
+          `document.querySelectorAll('[aria-label="보유종목"] tbody tr').length===23&&document.querySelectorAll('[aria-label="관심종목 요약"] tbody tr').length===32`,
+        ),
+      'long sidebar lists',
+    )
+    await sleep(200)
+    const scrollLists = () =>
+      js(`(()=>{
+      const held=document.querySelector('[aria-label="보유종목"] table').parentElement
+      const watch=document.querySelector('[aria-label="관심종목 요약"] table').parentElement
+      const book=document.querySelector('[aria-label="호가"]').parentElement
+      book.scrollTop=book.scrollHeight
+      const chart=document.querySelector('[aria-label="차트"] svg[role=img]').getBoundingClientRect()
+      held.scrollTop=45
+      const independent=held.scrollTop>0 && watch.scrollTop===0
+      watch.scrollTop=37
+      const watchHeader=watch.querySelector('thead').getBoundingClientRect()
+      const result={independent:independent&&held.scrollTop!==watch.scrollTop&&watch.scrollTop>0,
+        header:Math.abs(watchHeader.top-watch.getBoundingClientRect().top)<1,
+        reachable:chart.bottom<=book.getBoundingClientRect().bottom+1,
+        overflow:[held,watch,book].some(node=>node.scrollWidth>node.clientWidth+1)}
+      held.scrollTop=watch.scrollTop=book.scrollTop=0
+      return result
+    })()`)
+    assert.deepEqual(await scrollLists(), {
+      independent: true,
+      header: true,
+      reachable: true,
+      overflow: false,
+    })
+    win.setSize(1440, 920)
+    await sleep(300)
+    await verifySidebar()
+    const sidebarTable = '[aria-label="관심종목 요약"] table'
+    const sidebarCodes = () =>
+      js(
+        `[...document.querySelectorAll('${sidebarTable} tbody tr')].slice(0,4).map(r=>r.dataset.symbol)`,
+      )
+    assert.deepEqual(await sidebarCodes(), ['880001', '880003', '880005', '005930'])
+    const beforeDrag = watchCommands.length
+    await dragRow(sidebarTable, 0, 3)
+    assert.equal(watchCommands.length, beforeDrag)
+    await dragRow(sidebarTable, 0, 1)
+    await until(async () => (await sidebarCodes())[0] === '880003', 'reorder ready in sidebar')
+    const rowColor = () =>
+      js(`getComputedStyle(document.querySelector('${sidebarTable} tbody tr button')).color`)
+    const color = await rowColor()
+    await js(`document.querySelector('${sidebarTable} tbody tr button').click()`)
+    await until(
+      () => js(`document.querySelector('${sidebarTable} tbody tr').ariaSelected==='true'`),
+      'ready row selected',
+    )
+    assert.equal(await rowColor(), color)
+    assert.notEqual(
+      await rowColor(),
+      await js(
+        `getComputedStyle(document.querySelector('${sidebarTable} tbody tr[data-tier=watch] button')).color`,
+      ),
+    )
+    await js(
+      `document.querySelector('${sidebarTable} tbody tr[data-symbol="005930"] button').click()`,
+    )
+    await until(
+      () =>
+        js(
+          `document.querySelector('${sidebarTable} tbody tr[data-symbol="005930"]').ariaSelected==='true'`,
+        ),
+      'selection restored',
+    )
+    await shot('sidebar-lists-dark')
+    await js(`document.documentElement.classList.remove('dark')`)
+    await shot('sidebar-lists')
+    extraHoldings = []
+    watchState = { ...plainList, revision: watchState.revision + 1 }
+    win.webContents.send('watch:changed', watchState)
+    await until(
+      () => js(`document.querySelectorAll('[aria-label="보유종목"] tbody tr').length===2`),
+      'original sidebar restored',
+    )
+    win.setSize(1600, 1000)
+    await sleep(300)
+    await verifySidebar()
     // Switching stocks keeps every block in place while the new data loads. Layout is read
     // synchronously (forced layout), so throttled timers in a background window cannot hide it.
     const layoutNow = () =>
@@ -2914,6 +3958,7 @@ app
         `${name} chart`,
       )
       const loaded = await layoutNow()
+      assert.equal((await metrics()).includes('시가총액—PER—PBR—'), name === 'SK하이닉스')
       for (const key of ['top', 'left', 'chart', 'book', 'width'])
         for (const [phase, value] of [
           ['loading', loading],
@@ -3039,6 +4084,31 @@ app
       js(
         `document.querySelector('[aria-label="${label}"]').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))`,
       )
+    const quantity = () => js(`document.querySelector('[aria-label="주문 수량"]').value`)
+    const chooseMode = (mode) =>
+      js(
+        `[...document.querySelectorAll('[aria-label="수량 입력 방식"] button')].find(e=>e.textContent==='${mode}').click()`,
+      )
+    const tradeAt = (id, price) =>
+      win.webContents.send('market:changed', {
+        key: '005930_AL',
+        status: 'connected',
+        book: bookData,
+        bookReceivedAt: new Date().toISOString(),
+        trades: [{ id, time: '100010', price, quantity: '10', direction: 'buy' }],
+        gap: false,
+      })
+    await until(
+      async () => (await quantity()) === '10',
+      '12% strategy allocates 11% of total assets including holdings',
+    )
+    assert.ok(await js(`document.querySelector('[aria-label="주문 수량"]').readOnly`))
+    await js(`document.querySelector('[aria-label="101,900원 매수 (더블클릭)"]').click()`)
+    await until(async () => (await quantity()) === '9', 'clicked level changes quantity')
+    tradeAt(2, '100900')
+    await until(async () => (await quantity()) === '10', 'next tick restores current price')
+    tradeAt(3, '101900')
+    await until(async () => (await quantity()) === '9', 'auto follows live trades')
     await dbl('100,900원 매수 (더블클릭)')
     await until(
       () => js(`!!document.querySelector('[aria-label="주문 확인창 닫기"]')`),
@@ -3053,14 +4123,94 @@ app
       (({ symbol, side, venue, price, quantity }) => ({ symbol, side, venue, price, quantity }))(
         brokerOrders[0],
       ),
-      { symbol: '005930', side: 'buy', venue: 'SOR', price: '100900', quantity: '1' },
+      { symbol: '005930', side: 'buy', venue: 'SOR', price: '100900', quantity: '10' },
     )
     await js(`document.querySelector('[aria-label="주문 확인창 닫기"]')?.click()`)
     await sleep(200)
-    // 30 x 100,900 = 3,027,000 exceeds the 2,500,000 pyramiding cap: blocked before sending.
+    const setStrategy = (enabled, maxBuyPercent) =>
+      js(
+        `window.desktop.setTradingSettings({pyramiding:{enabled:${enabled},maxBuyPercent:${maxBuyPercent}},confirmOrders:true})`,
+      )
+    await setStrategy(true, 1)
+    await until(async () => (await quantity()) === '0', 'no one-share fallback at 1%')
+    await dbl('100,900원 매수 (더블클릭)')
+    await until(
+      () =>
+        js(
+          `document.querySelector('[aria-label="클릭 호가 주문"] [role=alert]')?.textContent.includes('0주')`,
+        ),
+      'zero blocked',
+    )
+    await setStrategy(false, 12)
+    await until(
+      () =>
+        js(
+          `document.querySelector('[aria-label="수량 입력 방식"] button').disabled && !document.querySelector('[aria-label="주문 수량"]').readOnly`,
+        ),
+      'manual only while strategy disabled',
+    )
+    await setStrategy(true, 12)
+    tradeAt(4, '100900')
+    await until(async () => (await quantity()) === '10', 'auto restored when enabled')
+    await dbl('100,900원 매수 (더블클릭)')
+    await until(
+      () => js(`!!document.querySelector('[aria-label="주문 확인창 닫기"]')`),
+      'pending buy',
+    )
+    orderAssets = 4_600_000
+    await until(async () => (await quantity()) === '5', 'total assets refresh')
+    await js(
+      `[...document.querySelectorAll('button')].find(e=>e.textContent==='매수 주문'&&!e.disabled).click()`,
+    )
+    await until(
+      () =>
+        js(
+          `document.querySelector('[aria-label="클릭 호가 주문"] [role=alert]')?.textContent.includes('자동 수량이 변경')`,
+        ),
+      'recheck reduced budget before confirmation',
+    )
+    holdingsAge = 31_000
+    await until(async () => (await quantity()) === '', 'stale assets clear auto quantity')
+    await dbl('100,900원 매수 (더블클릭)')
+    await until(
+      () =>
+        js(
+          `document.querySelector('[aria-label="클릭 호가 주문"] [role=alert]')?.textContent.includes('최신 추정자산')`,
+        ),
+      'stale snapshot blocked',
+    )
+    assert.equal(brokerOrders.length, 1)
+    holdingsAge = 0
+    orderAssets = limitAssets
+    orderDeposit = 500_000
+    await until(
+      async () => (await quantity()) === '10',
+      'same total assets restore the same quantity even with less cash than the order value',
+    )
+    orderAssets = null
+    await until(async () => (await quantity()) === '', 'missing assets never fall back to cash')
+    orderAssets = limitAssets
+    await until(async () => (await quantity()) === '10', 'fresh assets recovered')
+    await chooseMode('수동')
+    await until(
+      () => js(`!document.querySelector('[aria-label="주문 수량"]').readOnly`),
+      'editable quantity',
+    )
+    // The manual quantity still has to pass the per-order buy cap.
     await js(
       `(()=>{const el=document.querySelector('[id^="click-quantity-"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'30');el.dispatchEvent(new Event('input',{bubbles:true}))})()`,
     )
+    tradeAt(5, '101000')
+    await until(
+      () => js(`document.querySelector('.market-quote').textContent.includes('101,000')`),
+      'manual tick',
+    )
+    assert.equal(await quantity(), '30')
+    await shot('sidebar-manual')
+    await chooseMode('자동')
+    await until(async () => (await quantity()) === '10', 'switch back to auto')
+    await chooseMode('수동')
+    await until(async () => (await quantity()) === '30', 'preserve manual input')
     await dbl('100,900원 매수 (더블클릭)')
     await until(
       () =>
@@ -3074,23 +4224,28 @@ app
     await js(
       `window.desktop.setTradingSettings({pyramiding:{enabled:true,maxBuyPercent:25},confirmOrders:false})`,
     )
-    await until(
-      () =>
-        js(
-          `document.querySelector('[aria-label="클릭 호가 주문"]').textContent.includes('확인창 끔')`,
-        ),
-      'confirmation off',
+    assert.equal(
+      await js(
+        `/확인창 끔|더블클릭 주문|통합 지정가/.test(document.querySelector('[aria-label="클릭 호가 주문"]').textContent)`,
+      ),
+      false,
     )
     await dbl('101,000원 매도 (더블클릭)')
     await until(() => Promise.resolve(brokerOrders.length === 2), 'immediate sell')
     assert.equal(brokerOrders[1].side, 'sell')
     assert.equal(await js(`!!document.querySelector('[aria-label="주문 확인창 닫기"]')`), false)
-    // The stock name opens the stock information card on hover or keyboard focus.
+    // Focusing or hovering the picker must leave the order book unobstructed.
     await focusWindow()
     await js(
       `document.querySelector('[aria-label="시장 위젯 사이드바"] header [aria-label="종목 선택"]').focus()`,
     )
-    await until(() => js(`!!document.querySelector('[aria-label="종목정보"]')`), 'stock info card')
+    const pickerPoint = await js(
+      `(()=>{const b=document.querySelector('[aria-label="시장 위젯 사이드바"] header [aria-label="종목 선택"]').getBoundingClientRect();return {x:Math.round(b.x+b.width/2),y:Math.round(b.y+b.height/2)}})()`,
+    )
+    win.webContents.sendInputEvent({ type: 'mouseMove', ...pickerPoint })
+    await sleep(460)
+    assert.equal(await js(`!!document.querySelector('[aria-label="종목정보"]')`), false)
+    assert.equal(await metrics(), '시가총액351.23조PER12.34배PBR1.20배거래대금90억')
     await shot('sidebar-stock-info')
     await js(`document.activeElement?.blur()`)
     if (!chartOnly) await readyAndAlerts()

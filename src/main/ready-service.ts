@@ -17,12 +17,13 @@ import {
   defaultReadySettings,
   describeCondition,
   detectSignals,
+  enabledSignalCount,
   evaluateReadyRules,
   inReadySession,
   parseAiSettings,
   parseReadyReply,
   parseReadyRules,
-  parseSignalSettings,
+  parseSignalMonitor,
   READY_OUTPUT_FORMAT,
   type ReadyAiSettings,
   type ReadyAnalysis,
@@ -34,11 +35,13 @@ import {
   type ReadyRules,
   type ReadySettings,
   type ReadySignal,
+  type ReadySignalConditions,
   type ReadyState,
   readyRejection,
   rulesLookback,
   SIGNAL_LABELS,
 } from '../shared/ready.ts'
+import { allowsReadyBuy, checkReadyBuy, readyBuyDescription } from '../shared/ready-buy.ts'
 import type { StockQuote } from '../shared/stock-cache.ts'
 import { koreaDay, type WatchState, type WatchStock } from '../shared/watchlist.ts'
 import { globalMarketText, summarizeMinutes } from './ai-context.ts'
@@ -121,6 +124,18 @@ function minuteStart(time: string) {
   )
 }
 
+/** Only explicitly configured stocks with at least one active rule enter the daily check. */
+function canMonitor(
+  stock: WatchStock,
+): stock is WatchStock & { signalConditions: ReadySignalConditions } {
+  return !!stock.buyLimits && enabledSignalCount(stock.signalConditions) > 0
+}
+
+const monitorKey = (stock: WatchStock) => JSON.stringify([stock.buyLimits, stock.signalConditions])
+type AnalysisTask =
+  | { symbol: string; trigger: 'manual' | 'schedule' }
+  | { symbol: string; trigger: 'signal'; key: string }
+
 /**
  * Runs the ready list: checks stocks against the registration rules, watches the listed stocks'
  * minute bars for anomalies, and has an AI agent analyse them on a schedule.
@@ -136,12 +151,13 @@ export class ReadyService {
   private analyzer: NewsAnalyzerPort
   private analyzerStatus: { status: AnalyzerStatus; error?: string } = { status: 'idle' }
   private analyzerStarted = false
-  private queue: { symbol: string; trigger: ReadyAnalysis['trigger'] }[] = []
+  private queue: AnalysisTask[] = []
   private running = new Map<string, AbortController>()
   /** `symbol:kind` → time until which that signal stays quiet. */
   private cooldown = new Map<string, number>()
   /** Last minute bar judged per stock. */
   private judged = new Map<string, string>()
+  private monitorKeys = new Map<string, string>()
   private signalAnalysisAt = new Map<string, number>()
   private analysisAlertAt = new Map<string, { at: number; score: number }>()
   private nextSignalCheck = 0
@@ -199,7 +215,7 @@ export class ReadyService {
     this.settings = {
       rules: attempt(() => parseReadyRules(saved.rules), defaults.rules),
       signals: attempt(
-        () => parseSignalSettings({ ...defaults.signals, ...(saved.signals as object) }),
+        () => parseSignalMonitor({ ...defaults.signals, ...(saved.signals as object) }),
         defaults.signals,
       ),
       ai: attempt(
@@ -258,7 +274,9 @@ export class ReadyService {
       signals: structuredClone(this.signals),
       monitor: {
         watching:
-          signals.enabled && inReadySession(signals.session, this.now()) && this.ready().length > 0,
+          signals.enabled &&
+          inReadySession(signals.session, this.now()) &&
+          this.ready().some(canMonitor),
         lastCheckAt: this.lastCheckAt,
         checked: this.checkedCount,
         nextAnalysisAt:
@@ -324,7 +342,9 @@ export class ReadyService {
         this.requestRecheck()
         break
       case 'signals':
-        this.settings.signals = structuredClone(command.signals)
+        this.settings.signals = parseSignalMonitor(command.signals)
+        this.judged.clear()
+        this.checkedCount = 0
         this.nextSignalCheck = 0
         break
       case 'ai': {
@@ -349,7 +369,7 @@ export class ReadyService {
           : this.ready()
         if (command.symbol && !targets.length) throw new Error('준비된 종목에 없는 종목입니다.')
         if (!targets.length) throw new Error('준비된 종목이 없습니다.')
-        for (const stock of targets) this.enqueue(stock.symbol, 'manual')
+        for (const stock of targets) this.enqueue(stock, 'manual')
         return
       }
       case 'cancel':
@@ -391,7 +411,24 @@ export class ReadyService {
       }
     this.queue = this.queue.filter((item) => ready.has(item.symbol))
     for (const [symbol, controller] of this.running) if (!ready.has(symbol)) controller.abort()
-    for (const symbol of this.judged.keys()) if (!ready.has(symbol)) this.judged.delete(symbol)
+    for (const symbol of this.monitorKeys.keys()) {
+      if (ready.has(symbol)) continue
+      this.monitorKeys.delete(symbol)
+      this.judged.delete(symbol)
+      this.signalAnalysisAt.delete(symbol)
+      for (const key of this.cooldown.keys())
+        if (key.startsWith(`${symbol}:`)) this.cooldown.delete(key)
+      changed = true
+    }
+    for (const stock of state.stocks) {
+      if (stock.tier !== 'ready') continue
+      const key = monitorKey(stock)
+      if (this.monitorKeys.get(stock.symbol) === key) continue
+      this.monitorKeys.set(stock.symbol, key)
+      this.judged.delete(stock.symbol)
+      this.nextSignalCheck = 0
+      changed = true
+    }
     for (const symbol of known)
       if (!this.checks.has(symbol)) {
         this.pendingChecks.add(symbol)
@@ -571,7 +608,7 @@ export class ReadyService {
       const ready = this.ready()
       if (ready.length) {
         this.lastAnalysisAt = new Date(now).toISOString()
-        for (const stock of ready) this.enqueue(stock.symbol, 'schedule')
+        for (const stock of ready) this.enqueue(stock, 'schedule')
         this.save()
       }
       this.publish()
@@ -594,30 +631,58 @@ export class ReadyService {
   /** Judges the newest minute bars of every ready stock and alerts on what fires. */
   checkSignals(now = this.now()) {
     const settings = this.settings.signals
-    const ready = this.ready()
+    if (!settings.enabled || !inReadySession(settings.session, now)) return
+    const ready = this.ready().filter(canMonitor)
     const quotes = new Map(
       (ready.length ? this.options.quotes(ready.map((stock) => stock.symbol)) : []).map((quote) => [
         quote.code,
         quote,
       ]),
     )
+    const stats = this.options.stats?.()
+    const peaks = this.options.peaks?.()
     let fired = false
+    let checked = 0
     for (const stock of ready) {
+      const quote = quotes.get(stock.symbol)
+      const check = checkReadyBuy(stock, quote, stats?.[stock.symbol], peaks?.[stock.symbol], now)
+      if (!allowsReadyBuy(check)) {
+        // Never replay a spike from the blocked interval or use up the cooldown.
+        this.judged.delete(stock.symbol)
+        continue
+      }
+      checked++
       const bars = this.options.minutes(stock.symbol)
       const last = bars.at(-1)
-      if (!last || minuteStart(last.time) < now - FRESH_BAR_MS) continue
-      const found = detectSignals(bars, settings, this.judged.get(stock.symbol)).filter(
-        (signal) => {
-          const key = `${stock.symbol}:${signal.kind}`
-          if ((this.cooldown.get(key) ?? 0) > now) return false
-          this.cooldown.set(key, now + settings.cooldownMinutes * 60_000)
-          return true
-        },
+      if (
+        !last?.time.startsWith(kstDate(now)) ||
+        minuteStart(last.time) < now - FRESH_BAR_MS ||
+        minuteStart(last.time) > now
       )
+        continue
+      // Prefer the absolute change. A rounded percentage can move an exact breakout below its threshold.
+      const previousClose =
+        quote?.price == null
+          ? undefined
+          : quote.change != null
+            ? quote.price - quote.change
+            : quote.ratio != null && quote.ratio > -100
+              ? quote.price / (1 + quote.ratio / 100)
+              : undefined
+      const found = detectSignals(
+        bars,
+        { ...settings, ...stock.signalConditions },
+        this.judged.get(stock.symbol),
+        previousClose,
+      ).filter((signal) => {
+        const key = `${stock.symbol}:${signal.kind}`
+        if ((this.cooldown.get(key) ?? 0) > now) return false
+        this.cooldown.set(key, now + settings.cooldownMinutes * 60_000)
+        return true
+      })
       this.judged.set(stock.symbol, last.time)
       if (!found.length) continue
       fired = true
-      const quote = quotes.get(stock.symbol)
       const at = new Date(now).toISOString()
       for (const signal of found)
         this.signals.unshift({
@@ -646,11 +711,11 @@ export class ReadyService {
         now - (this.signalAnalysisAt.get(stock.symbol) ?? 0) >= SIGNAL_ANALYSIS_GAP
       ) {
         this.signalAnalysisAt.set(stock.symbol, now)
-        this.enqueue(stock.symbol, 'signal')
+        this.enqueue(stock, 'signal')
       }
     }
     this.signals = this.signals.slice(0, SIGNAL_HISTORY)
-    this.checkedCount = ready.length
+    this.checkedCount = checked
     this.lastCheckAt = new Date(now).toISOString()
     if (fired) this.save()
     this.publish()
@@ -658,7 +723,8 @@ export class ReadyService {
 
   // ---- AI analysis -----------------------------------------------------------------------------
 
-  private enqueue(symbol: string, trigger: ReadyAnalysis['trigger']) {
+  private enqueue(stock: WatchStock, trigger: ReadyAnalysis['trigger']) {
+    const { symbol } = stock
     if (this.running.has(symbol) || this.queue.some((item) => item.symbol === symbol)) return
     const previous = this.analyses[symbol]
     this.analyses[symbol] = {
@@ -674,7 +740,7 @@ export class ReadyService {
       agentId: this.settings.ai.agentId,
     }
     // A stock that just fired a signal jumps the queue.
-    if (trigger === 'signal') this.queue.unshift({ symbol, trigger })
+    if (trigger === 'signal') this.queue.unshift({ symbol, trigger, key: monitorKey(stock) })
     else this.queue.push({ symbol, trigger })
     this.publish()
     this.pump()
@@ -688,7 +754,7 @@ export class ReadyService {
       this.queue.length
     ) {
       const next = this.queue.shift()
-      if (next) void this.analyze(next.symbol, next.trigger)
+      if (next) void this.analyze(next)
     }
   }
 
@@ -709,10 +775,28 @@ export class ReadyService {
     this.publish()
   }
 
-  private async analyze(symbol: string, trigger: ReadyAnalysis['trigger']) {
+  /** A queued or running signal analysis may outlive the stock settings that triggered it. */
+  private currentTrigger(task: AnalysisTask, stock: WatchStock) {
+    return (
+      task.trigger !== 'signal' ||
+      (this.settings.signals.enabled &&
+        this.settings.ai.enabled &&
+        this.settings.ai.onSignal &&
+        canMonitor(stock) &&
+        task.key === monitorKey(stock))
+    )
+  }
+
+  private async analyze(task: AnalysisTask) {
+    const { symbol, trigger } = task
     const stock = this.ready().find((item) => item.symbol === symbol)
     if (!stock) {
       delete this.analyses[symbol]
+      this.publish()
+      return
+    }
+    if (!this.currentTrigger(task, stock)) {
+      this.settle(symbol)
       this.publish()
       return
     }
@@ -765,12 +849,18 @@ export class ReadyService {
       this.running.delete(symbol)
     }
     if (this.disposed) return
-    if (!this.ready().some((item) => item.symbol === symbol)) delete this.analyses[symbol]
+    const latest = this.ready().find((item) => item.symbol === symbol)
+    if (!latest) delete this.analyses[symbol]
     else if (cancelled) this.settle(symbol)
     else {
       this.analyses[symbol] = analysis
-      if (analysis.status === 'done' && analysis.result && trigger !== 'manual')
-        this.alertAnalysis(stock, analysis, settings)
+      if (
+        analysis.status === 'done' &&
+        analysis.result &&
+        trigger !== 'manual' &&
+        this.currentTrigger(task, latest)
+      )
+        this.alertAnalysis(latest, analysis, settings)
     }
     this.save()
     this.publish()
@@ -784,6 +874,15 @@ export class ReadyService {
       return
     }
     const now = this.now()
+    // A limit may have changed or midnight may have passed while the model was running.
+    const check = checkReadyBuy(
+      stock,
+      this.options.quotes([stock.symbol])[0],
+      this.options.stats?.()[stock.symbol],
+      this.options.peaks?.()[stock.symbol],
+      now,
+    )
+    if (!allowsReadyBuy(check)) return
     const last = this.analysisAlertAt.get(stock.symbol)
     // A stock that keeps qualifying alerts again only when it strengthens or after a while.
     if (last && result.score < last.score + 10 && now - last.at < ANALYSIS_ALERT_GAP) return
@@ -852,6 +951,14 @@ export class ReadyService {
     }
     sections.push(about.join('\n'))
     if (include.eligibility) {
+      const buy = checkReadyBuy(
+        stock,
+        quote,
+        this.options.stats?.()[stock.symbol],
+        this.options.peaks?.()[stock.symbol],
+        now,
+      )
+      sections.push(`[당일 매수 조건] ${readyBuyDescription(stock.buyLimits)} · ${buy.reason}`)
       const check = this.checks.get(stock.symbol)
       const rules = this.settings.rules
       if (check?.results.length)

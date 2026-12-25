@@ -43,7 +43,7 @@ export function CandlePlot({
   interval,
   onZoom,
   onPan,
-  height = 370,
+  height: preferredHeight = 370,
   compact = false,
 }: {
   bars: ChartBar[]
@@ -54,10 +54,11 @@ export function CandlePlot({
   onPan: (delta: number) => void
   /** Plot height in px; price and volume panes keep their proportions. */
   height?: number
-  /** Fixed-height single-line summary so the block never changes size. */
+  /** Fit the remaining sidebar height, keeping the selected candle summary in view. */
   compact?: boolean
 }) {
-  const host = useRef<HTMLDivElement>(null)
+  const [availableHeight, setAvailableHeight] = useState<number>()
+  const height = compact ? (availableHeight ?? preferredHeight) : preferredHeight
   const plot = useRef<HTMLDivElement>(null)
   const drag = useRef<{ x: number; id: number } | undefined>(undefined)
   const wheelDelta = useRef(0)
@@ -65,12 +66,15 @@ export function CandlePlot({
   const [index, setIndex] = useState<number>()
   const clip = `ma-clip-${useId().replace(/[^\w-]/g, '')}`
   useEffect(() => {
-    const element = host.current
+    const element = plot.current
     if (!element) return
-    const observer = new ResizeObserver(() => setWidth(Math.max(280, element.clientWidth)))
+    const observer = new ResizeObserver(() => {
+      setWidth(Math.max(280, element.clientWidth))
+      if (compact) setAvailableHeight(Math.max(80, element.clientHeight))
+    })
     observer.observe(element)
     return () => observer.disconnect()
-  }, [])
+  }, [compact])
   const rangeKey = `${interval}:${bars[0]?.date}:${bars.at(-1)?.date}:${bars.length}`
   useEffect(() => {
     if (rangeKey) setIndex(undefined)
@@ -95,9 +99,10 @@ export function CandlePlot({
   const left = 8,
     right = width - 76,
     top = 20,
-    bottom = Math.round(height * 0.67),
-    volumeTop = Math.round(height * 0.757),
-    volumeBottom = Math.round(height * 0.919)
+    bottom = Math.round(height * (compact && height < 145 ? 0.6 : 0.67)),
+    volumeTop = Math.round(height * (compact && height < 145 ? 0.66 : 0.757)),
+    volumeBottom = compact ? height - 19 : Math.round(height * 0.919)
+  const tickCount = height < 145 ? 3 : height < 185 ? 4 : 5
   const min = Math.min(...bars.map((row) => Number(row.low)))
   const max = Math.max(...bars.map((row) => Number(row.high)))
   const padding = Math.max((max - min) * 0.08, max * 0.005, 1)
@@ -122,7 +127,9 @@ export function CandlePlot({
   })
   const entryWidth = (entry: (typeof legend)[number], withValue: boolean) =>
     13 + entry.label.length * 6 + (withValue ? 4 + entry.value.length * 6 : 0) + 10
-  const showValues = legend.reduce((sum, entry) => sum + entryWidth(entry, true), 0) <= width - 16
+  const showValues =
+    legend.reduce((sum, entry) => sum + entryWidth(entry, true), 0) <=
+    width - (compact && height < 145 ? 76 : 16)
   let legendX = left
   const legendItems = legend.map((entry) => {
     const item = { ...entry, x: legendX }
@@ -130,20 +137,28 @@ export function CandlePlot({
     return item
   })
   return (
-    <div ref={host}>
+    <div className={compact ? 'flex min-h-0 flex-1 flex-col' : undefined}>
       <div
         className={
           compact
-            ? 'h-[72px] space-y-1.5 overflow-hidden px-1 pb-2 tabular-nums'
+            ? 'market-chart-summary h-[42px] shrink-0 space-y-0.5 overflow-hidden px-1 tabular-nums'
             : 'min-h-22 space-y-2 px-1 pb-4 tabular-nums'
         }
       >
         <div className="flex items-baseline gap-3">
-          <strong className={`text-2xl font-semibold ${up ? 'text-red-500' : 'text-blue-500'}`}>
+          <strong
+            className={`${compact ? 'text-[15px] leading-5' : 'text-2xl'} font-semibold ${up ? 'text-red-500' : 'text-blue-500'}`}
+          >
             {chartNumber(selected.close)}
             <span className="ml-1 text-xs font-normal">원</span>
           </strong>
-          <span className="text-[11px] text-muted-foreground">
+          <span
+            className={
+              compact
+                ? 'truncate text-[10px] text-muted-foreground'
+                : 'text-[11px] text-muted-foreground'
+            }
+          >
             {chartDate(selected.date)}
             {selected.endDate && selected.endDate !== selected.date
               ? selected.date.length >= 12 && selected.endDate.startsWith(selected.date.slice(0, 8))
@@ -156,7 +171,7 @@ export function CandlePlot({
         <dl
           className={
             compact
-              ? 'flex flex-nowrap gap-x-3 overflow-hidden text-[11px] whitespace-nowrap'
+              ? 'flex flex-nowrap justify-between gap-x-1.5 overflow-hidden text-[10px] whitespace-nowrap'
               : 'flex flex-wrap gap-x-4 gap-y-1 text-[11px]'
           }
         >
@@ -168,7 +183,7 @@ export function CandlePlot({
               ['거래량', selected.volume],
             ] as const
           ).map(([label, value]) => (
-            <div key={label} className="flex gap-1.5">
+            <div key={label} className={compact ? 'flex gap-1' : 'flex gap-1.5'}>
               <dt className="text-muted-foreground">{label}</dt>
               <dd>
                 {chartNumber(value)}
@@ -187,7 +202,7 @@ export function CandlePlot({
         aria-valuetext={chartDate(selected.date)}
         tabIndex={0}
         aria-label={`${candleLabels[interval]}봉과 거래량 차트. 좌우 방향키로 날짜 이동`}
-        className="touch-none cursor-crosshair rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
+        className="min-h-0 flex-1 touch-none cursor-crosshair rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
         onKeyDown={(event) => {
           if (['+', '=', '-', 'PageUp', 'PageDown'].includes(event.key)) {
             event.preventDefault()
@@ -262,8 +277,8 @@ export function CandlePlot({
               <rect x={left} y={top} width={right - left} height={bottom - top} />
             </clipPath>
           </defs>
-          {Array.from({ length: 5 }, (_, i) => {
-            const value = ceiling - ((ceiling - floor) * i) / 4
+          {Array.from({ length: tickCount }, (_, i) => {
+            const value = ceiling - ((ceiling - floor) * i) / (tickCount - 1)
             return (
               <g key={value}>
                 <line
@@ -280,7 +295,12 @@ export function CandlePlot({
               </g>
             )
           })}
-          <text x={left} y={volumeTop - 9} fill="currentColor" fontSize={10}>
+          <text
+            x={compact ? right + 9 : left}
+            y={compact ? (volumeTop + volumeBottom) / 2 + 3 : volumeTop - 9}
+            fill="currentColor"
+            fontSize={10}
+          >
             거래량
           </text>
           <line
@@ -364,7 +384,7 @@ export function CandlePlot({
               <text
                 key={i}
                 x={x(i)}
-                y={height - 10}
+                y={height - (compact ? 5 : 10)}
                 textAnchor={i === 0 ? 'start' : i === bars.length - 1 ? 'end' : 'middle'}
                 fill="currentColor"
                 fontSize={10}

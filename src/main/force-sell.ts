@@ -16,9 +16,11 @@ import {
   type SellRoute,
   sellRoute,
 } from '../shared/force-sell.ts'
+import { placedLaterToday } from '../shared/market-day.ts'
 import type { OrderReceipt } from '../shared/orders.ts'
 import {
   forceSellActive,
+  readyBuyViolation,
   type TradingSettingsInput,
   type WatchScope,
 } from '../shared/trading-settings.ts'
@@ -46,6 +48,8 @@ export interface ForceSellSources {
   nxt?: (symbol: string) => boolean
   /** Whether ATS sent this order (checked before sending, so never judged here). */
   sentByApp?: (orderNumber: string) => boolean
+  /** Whether the market was seen trading today. Nothing is judged or sold before that. */
+  tradedToday?: () => boolean
   /** ATS is sending an order whose number isn't known yet. */
   sending?: () => boolean
   changed?: (state: ForceSellState) => void
@@ -79,6 +83,15 @@ export class ForceSellGuard {
     await mkdir(dirname(this.file), { recursive: true, mode: 0o700 })
     try {
       const saved = JSON.parse(await readFile(this.file, 'utf8')) as ForceSellState
+      if (saved && saved.version !== 2) {
+        // Older versions took the last session's buys for today's on holidays and weekends, so what
+        // they carried may be shares bought within the rules. Today's own are planned again.
+        saved.version = 2
+        delete saved.carried
+        delete saved.left
+        delete saved.waiting
+        if (!this.tradedToday()) saved.checks = {}
+      }
       if (
         saved &&
         saved.day === this.state.day &&
@@ -96,6 +109,9 @@ export class ForceSellGuard {
     } catch {
       // No record for today yet, or unreadable: buys are judged again as they are seen.
     }
+  }
+  private tradedToday() {
+    return this.sources.tradedToday?.() ?? true
   }
   snapshot(): ForceSellState {
     this.rollDay()
@@ -139,6 +155,19 @@ export class ForceSellGuard {
     }
     if (account.day !== this.state.day) return
     const settings = this.sources.settings()
+    // Turning forced selling off drops what earlier days left, on closed days too.
+    if (!settings.forceSell.enabled) delete this.state.carried
+    // Until the market trades, every listed buy is an earlier session's. Carried shares keep waiting.
+    if (!this.tradedToday()) {
+      this.state.waiting = this.state.carried?.length
+        ? '오늘 시장 거래가 확인되면(휴장일 제외) 전날 팔지 못한 위반 수량을 매도합니다.'
+        : undefined
+      return
+    }
+    const watch = this.sources.watch()
+    // During launch the rules for ready stocks are unknown, even under the 'any' scope.
+    if (!watch) return
+    const pending = new Set<string>()
     // Judge each buy order the first time it is seen, open or filled, with the rules of now.
     // While ATS is sending an order its number is unknown, so wait for the receipt.
     const seen = this.sources.sending?.()
@@ -150,11 +179,30 @@ export class ForceSellGuard {
     const assets = fresh('holdings') ? account.summary?.assets : undefined
     for (const order of seen) {
       const key = orderKey(order.orderNumber)
-      if (order.side !== 'buy' || !key || this.state.checks[key]) continue
-      const check = this.sources.sentByApp?.(order.orderNumber)
-        ? appBuy(order)
-        : judgeBuy(order, settings, this.sources.watch(), assets)
-      if (check) this.state.checks[key] = check
+      if (order.side !== 'buy' || !key || placedLaterToday(order.time, now)) continue
+      const known = this.state.checks[key]
+      if (known?.pendingReady) {
+        // Only the missing decision can change. Keep the cap and time/scope verdict from first sight.
+        const violation = settings.forceSell.enabled
+          ? readyBuyViolation(known.symbol, watch, this.state.day + known.time)
+          : undefined
+        if (violation?.code === 'READY_BUY_PENDING') pending.add(order.name)
+        else {
+          delete known.pendingReady
+          if (violation) {
+            known.violation = violation
+            known.enforced = true
+            delete known.excess
+          }
+        }
+      } else if (!known) {
+        const check = this.sources.sentByApp?.(order.orderNumber)
+          ? appBuy(order)
+          : judgeBuy(order, settings, watch, assets, this.state.day)
+        if (check) this.state.checks[key] = check
+        if (check?.pendingReady || (!check && watch.ready.includes(order.symbol)))
+          pending.add(order.name)
+      }
     }
     // Shares above the pyramiding cap grow as an order fills; keep the count for display.
     for (const trade of fresh('trades') ? (account.trades ?? []) : []) {
@@ -164,7 +212,13 @@ export class ForceSellGuard {
       if (excess > 0) check.excess = excess
       else delete check.excess
     }
-    if (!forceSellActive(settings)) {
+    const enforceReady =
+      watch.ready.length > 0 ||
+      Boolean(this.state.carried?.length) ||
+      Object.values(this.state.checks).some(
+        (check) => check.enforced && check.violation?.code === 'READY_BUY_REQUIRED',
+      )
+    if (!forceSellActive(settings, enforceReady)) {
       // Turning forced selling off also drops what would be carried to the next day.
       this.state.waiting = undefined
       this.state.left = []
@@ -180,7 +234,9 @@ export class ForceSellGuard {
     })
     for (const symbol of this.streak.keys())
       if (!plan.some((item) => item.symbol === symbol)) this.streak.delete(symbol)
-    const waiting: string[] = []
+    const waiting = [...pending].map(
+      (name) => `${name} · 매수 조건 판정에 필요한 자료를 기다리고 있습니다.`,
+    )
     // Shares still unsold after this round, carried to the next day if the day ends first.
     const left: ForceSellItem[] = []
     for (const item of plan) {
@@ -256,7 +312,7 @@ export class ForceSellGuard {
 }
 
 function empty(day: string): ForceSellState {
-  return { day, checks: {}, sells: [] }
+  return { version: 2, day, checks: {}, sells: [] }
 }
 
 /**

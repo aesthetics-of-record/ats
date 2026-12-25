@@ -11,12 +11,14 @@ import {
 import { type ReactNode, useEffect, useState } from 'react'
 import type { MinutePeak, WatchDailyStats, WatchMinuteStatus } from '../../../shared/market-context'
 import {
+  enabledSignalCount,
   type ReadyAnalysis,
   type ReadyCheck,
   type ReadyRules,
   type ReadySignal,
   SIGNAL_LABELS,
 } from '../../../shared/ready'
+import { checkReadyBuy } from '../../../shared/ready-buy'
 import type { StockQuote } from '../../../shared/stock-cache'
 import {
   koreaDay,
@@ -30,8 +32,10 @@ import {
 import { brokerNumber, receivedTime, trendClass } from '../lib/market-format'
 import { peakRange, shortWon } from '../lib/watch-sort'
 import { NoteEditor } from './note-editor'
+import { BuyStatus } from './ready-buy'
 import { barClock, checkLines, clockOf, StanceChip } from './ready-marks'
 import { Button } from './ui/button'
+import { priceVsHigh, recordPercent, WatchTurnover } from './watch-metrics'
 
 /** Centered dialog used for a stock's details and the market note. */
 export function PanelDialog({
@@ -103,6 +107,9 @@ export function WatchStockDialog({
   onSelect,
   onRemove,
   onMove,
+  onBuyLimits,
+  onRationale,
+  onSignals,
   onAnalyze,
   onCancelAnalysis,
 }: {
@@ -124,6 +131,9 @@ export function WatchStockDialog({
   onSelect: () => void
   onRemove: () => void
   onMove: (tier: WatchTier) => void
+  onBuyLimits: () => void
+  onRationale: () => void
+  onSignals: () => void
   onAnalyze: () => void
   onCancelAnalysis: () => void
 }) {
@@ -131,7 +141,9 @@ export function WatchStockDialog({
   useEffect(() => {
     if (!open) setConfirming(false)
   }, [open])
+  const buy = checkReadyBuy(stock, quote, stats, peak, Date.now())
   const ready = stock.tier === 'ready'
+  const signalCount = enabledSignalCount(stock.signalConditions)
   const lines = check && check.state !== 'off' ? checkLines(check, rules) : []
   const item = (label: string, value: ReactNode, note?: ReactNode) => (
     <div className="min-w-0 rounded-lg bg-muted/45 px-3 py-2">
@@ -180,7 +192,7 @@ export function WatchStockDialog({
           )}
           {item(
             '거래대금',
-            shortWon(quote?.tradeValue),
+            <WatchTurnover value={quote?.tradeValue} volumePercent={buy.yearPercent} />,
             quote?.volume == null ? '' : `거래량 ${compact(quote.volume)}주`,
           )}
           {item(
@@ -190,6 +202,54 @@ export function WatchStockDialog({
           )}
         </dl>
       </section>
+      {ready && (
+        <button
+          type="button"
+          className="mt-3 flex w-full items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs hover:bg-muted/50"
+          onClick={onRationale}
+        >
+          <span className="shrink-0 font-medium">오늘의 명분</span>
+          <strong>{stock.rationale?.verdict ?? '미작성'}</strong>
+          <span className="truncate text-muted-foreground">
+            {stock.rationale?.text ?? 'O로 저장해야 매수 가능'}
+          </span>
+          <span className="ml-auto shrink-0 text-muted-foreground">작성·기록 ›</span>
+        </button>
+      )}
+      {ready && (
+        <button
+          type="button"
+          onClick={onBuyLimits}
+          className="mt-3 flex w-full flex-wrap items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs hover:bg-muted/50"
+        >
+          <span className="font-medium">당일 매수 조건</span>
+          <BuyStatus check={buy} />
+          {stock.buyLimits && stock.buyLimits.enabled !== false && (
+            <span className="text-muted-foreground">
+              3년 최고 거래량 대비 {stock.buyLimits.yearPercent}% · 3분봉 최고{' '}
+              {stock.buyLimits.peakEok}억 원 이상
+            </span>
+          )}
+          <span className="ml-auto text-muted-foreground">설정 ›</span>
+        </button>
+      )}
+      {ready && (
+        <button
+          type="button"
+          onClick={onSignals}
+          className="mt-1.5 flex w-full items-center gap-2 rounded-lg border px-3 py-2.5 text-left text-xs hover:bg-muted/50"
+        >
+          특이점 감지
+          {stock.signalConditions ? (
+            <span className="text-muted-foreground">
+              {signalCount ? `${signalCount}개 켜짐` : '꺼짐'}
+            </span>
+          ) : (
+            <span className="text-amber-700 dark:text-amber-300">설정 필요</span>
+          )}
+          <span className="ml-auto text-muted-foreground">설정 ›</span>
+        </button>
+      )}
       {ready && (
         <AnalysisSection analysis={analysis} onAnalyze={onAnalyze} onCancel={onCancelAnalysis} />
       )}
@@ -249,7 +309,12 @@ export function WatchStockDialog({
       )}
       <section aria-label="일봉 기록" className="mt-4">
         <h3 className="mb-1.5 text-xs font-medium">일봉 기록</h3>
-        <StockRecords stats={stats} minutes={minutes} price={quote?.price ?? null} />
+        <StockRecords
+          stats={stats}
+          minutes={minutes}
+          price={quote?.price ?? null}
+          volumePercent={buy.yearPercent}
+        />
       </section>
       <section aria-label="코멘트" className="mt-4">
         <h3 className="mb-1.5 text-xs font-medium">코멘트</h3>
@@ -466,10 +531,12 @@ function StockRecords({
   stats,
   minutes,
   price,
+  volumePercent,
 }: {
   stats?: WatchDailyStats
   minutes?: WatchMinuteStatus
   price: number | null
+  volumePercent?: number
 }) {
   const ath = stats?.allTimeHigh
   const volume = stats?.maxVolume3y
@@ -484,8 +551,8 @@ function StockRecords({
           <dd className="mt-0.5 truncate font-medium">
             {ready && ath ? `${ath.price.toLocaleString('ko-KR')}` : '—'}
             {ready && ath && price ? (
-              <span className={`ml-1 font-normal ${trendClass(price - ath.price)}`}>
-                {((price / ath.price - 1) * 100).toFixed(1)}%
+              <span className="ml-1 font-normal text-muted-foreground">
+                {recordPercent(priceVsHigh(stats, price))}
               </span>
             ) : null}
           </dd>
@@ -500,8 +567,8 @@ function StockRecords({
           </dd>
           <dd className="truncate text-[10px] text-muted-foreground">
             {ready && volume ? shortDate(volume.date) : ''}
-            {ready && volume && stats?.today?.volume
-              ? ` · 오늘 ${((stats.today.volume / volume.volume) * 100).toFixed(0)}%`
+            {ready && volume && volumePercent !== undefined
+              ? ` · 오늘 ${recordPercent(volumePercent)}`
               : ''}
           </dd>
         </div>

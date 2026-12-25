@@ -1,5 +1,13 @@
-import { Eye, LoaderCircle, RefreshCw } from 'lucide-react'
-import { type ReactNode, useEffect, useState } from 'react'
+import {
+  ChartNoAxesCombined,
+  Eye,
+  ListChecks,
+  LoaderCircle,
+  Radar,
+  RefreshCw,
+  Sparkles,
+} from 'lucide-react'
+import { useEffect, useState } from 'react'
 import { AGENT_IDS, AGENTS, type AgentId, type AgentSetupState } from '../../../shared/agents'
 import { MINUTE_SIZES, type MinuteDetail, type MinuteSize } from '../../../shared/market-context'
 import type { ModelConfig } from '../../../shared/models'
@@ -14,49 +22,105 @@ import {
   type ReadyAiSettings,
   type ReadyPromptPreview,
   type ReadySession,
-  type ReadySignalSettings,
+  type ReadySignalMonitor,
   type ReadyState,
   SIGNAL_INTERVALS,
 } from '../../../shared/ready'
 import { ipcError, useReady } from '../lib/use-ready'
 import { useWatchlist } from '../lib/use-watchlist'
-import { clockOf } from './ready-marks'
+import { BuyLimitsSettings } from './ready-buy'
+import { clockOf, signalStatus } from './ready-marks'
 import { ReadyRulesSettings } from './ready-rules-settings'
-import { NumberField, Segmented, ToggleTile } from './settings-fields'
+import { SignalList } from './ready-signal-list'
+import { Segmented, ToggleTile } from './settings-fields'
 import { SettingRow, SettingsGroup, SettingsHeader, SettingsSwitch } from './settings-layout'
 import { Button } from './ui/button'
 import { NativeSelect, NativeSelectOption } from './ui/native-select'
 import { Textarea } from './ui/textarea'
 
-type Tab = 'rules' | 'signals' | 'ai'
+type Tab = 'rules' | 'buy' | 'signals' | 'ai'
 
 /** Settings of the ready list: registration rules, the anomaly monitor and the AI analysis. */
 export function ReadySettings({
   setup,
+  onPrinciples,
   onAlertSettings,
 }: {
   setup?: AgentSetupState
+  onPrinciples: () => void
   onAlertSettings: () => void
 }) {
   const { state, error, setError, command } = useReady()
   const watch = useWatchlist()
   const [tab, setTab] = useState<Tab>('rules')
+  const stocks = watch.state?.stocks.filter((stock) => stock.tier === 'ready') ?? []
+  const missing = stocks.filter((stock) => !stock.buyLimits).length
+  const missingSignals = stocks.filter((stock) => !stock.signalConditions).length
   if (!state) return <p className="text-sm text-muted-foreground">설정을 불러오는 중…</p>
   return (
     <>
       <SettingsHeader
         title="준비된 종목"
-        description="매매할 종목만 올리는 목록입니다. 어떤 종목을 올릴 수 있는지, 올린 종목에서 어떤 움직임을 알릴지, AI가 무엇을 보고 분석할지 정합니다."
+        description="기본 등록 조건을 확인한 뒤, 각 종목의 당일 매수 조건과 특이점 감지 조건을 정합니다."
       />
       <Segmented
         label="준비된 종목 설정 항목"
-        className="mb-7"
+        className="ready-sections"
         value={tab}
         onChange={setTab}
         options={[
-          { value: 'rules', label: '등록 조건' },
-          { value: 'signals', label: '특이점 감지' },
-          { value: 'ai', label: 'AI 분석' },
+          {
+            value: 'rules',
+            label: (
+              <>
+                <ListChecks />
+                등록 조건
+              </>
+            ),
+          },
+          {
+            value: 'buy',
+            label: (
+              <>
+                <ChartNoAxesCombined />
+                당일 매수 조건
+                {missing > 0 && (
+                  <span
+                    title={`설정이 필요한 종목 ${missing}개`}
+                    className="rounded-md bg-amber-500/15 px-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+                  >
+                    {missing}
+                  </span>
+                )}
+              </>
+            ),
+          },
+          {
+            value: 'signals',
+            label: (
+              <>
+                <Radar />
+                특이점 감지
+                {missingSignals > 0 && (
+                  <span
+                    title={`감지 설정이 필요한 종목 ${missingSignals}개`}
+                    className="rounded-md bg-amber-500/15 px-1.5 text-[11px] text-amber-800 dark:text-amber-300"
+                  >
+                    {missingSignals}
+                  </span>
+                )}
+              </>
+            ),
+          },
+          {
+            value: 'ai',
+            label: (
+              <>
+                <Sparkles />
+                AI 분석
+              </>
+            ),
+          },
         ]}
       />
       {error && (
@@ -73,17 +137,32 @@ export function ReadySettings({
           watch={watch.state}
           onSave={(rules) => command({ type: 'rules', rules })}
         />
-      ) : tab === 'signals' ? (
-        <SignalSettings
-          state={state}
-          onSave={(signals) => void command({ type: 'signals', signals })}
-          onAlertSettings={onAlertSettings}
+      ) : tab === 'buy' ? (
+        <BuyLimitsSettings
+          stocks={stocks}
+          onSave={(limits) => watch.run({ type: 'buy-limits', limits })}
+          onPrinciples={onPrinciples}
         />
+      ) : tab === 'signals' ? (
+        <>
+          <SignalSettings
+            status={signalStatus(state, stocks)}
+            state={state}
+            onSave={(signals) => void command({ type: 'signals', signals })}
+            onAlertSettings={onAlertSettings}
+          />
+          <SignalList
+            stocks={stocks}
+            onSave={(symbol, conditions) =>
+              watch.run({ type: 'signal-conditions', symbol, conditions })
+            }
+          />
+        </>
       ) : (
         <AiSettings
           state={state}
           setup={setup}
-          ready={watch.state?.stocks.filter((stock) => stock.tier === 'ready') ?? []}
+          ready={stocks}
           setError={setError}
           onSave={(ai) => command({ type: 'ai', ai })}
           onAlertSettings={onAlertSettings}
@@ -121,84 +200,29 @@ function SessionSelect({
   )
 }
 
-/** One anomaly rule: a switch and a sentence with editable numbers. */
-function SignalCard({
-  title,
-  hint,
-  enabled,
-  disabled,
-  onToggle,
-  children,
-}: {
-  title: string
-  hint: string
-  enabled: boolean
-  disabled: boolean
-  onToggle: (enabled: boolean) => void
-  children: ReactNode
-}) {
-  return (
-    <div className="rule-card" data-off={!enabled || disabled}>
-      <div className="rule-card-head flex items-center gap-2">
-        <span className="text-[13px] font-semibold">{title}</span>
-        <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">{hint}</span>
-        <SettingsSwitch
-          aria-label={`${title} 감지`}
-          checked={enabled}
-          disabled={disabled}
-          onCheckedChange={onToggle}
-        />
-      </div>
-      <div className="rule-sentence mt-3">{children}</div>
-    </div>
-  )
-}
-
 const COOLDOWNS = [3, 5, 10, 15, 30, 60]
 
 function SignalSettings({
   state,
+  status,
   onSave,
   onAlertSettings,
 }: {
   state: ReadyState
-  onSave: (signals: ReadySignalSettings) => void
+  status: ReturnType<typeof signalStatus>
+  onSave: (signals: ReadySignalMonitor) => void
   onAlertSettings: () => void
 }) {
   const settings = state.settings.signals
-  const save = (next: Partial<ReadySignalSettings>) => onSave({ ...settings, ...next })
+  const save = (next: Partial<ReadySignalMonitor>) => onSave({ ...settings, ...next })
   const off = !settings.enabled
-  const monitor = state.monitor
   return (
     <>
-      <SettingsGroup
-        title="감시"
-        caption={
-          <>
-            앱이 실행 중일 때 준비된 종목의 네이버 1분봉(KRX+NXT 합성)을 확인합니다. 분봉은 종목마다
-            몇 초~수십 초 간격으로 갱신되어 실제 체결보다 조금 늦을 수 있습니다. 알림을 어디로
-            보낼지는{' '}
-            <button
-              type="button"
-              className="underline underline-offset-2 hover:text-foreground"
-              onClick={onAlertSettings}
-            >
-              설정 › 알림
-            </button>
-            에서 정합니다.
-          </>
-        }
-      >
+      <div className="settings-card mt-5">
         <SettingRow
           label="특이점 감시"
           htmlFor="ready-signals-enabled"
-          description={
-            off
-              ? '준비된 종목의 분봉 특이점을 알리지 않습니다.'
-              : monitor.watching
-                ? `감시 중 · ${monitor.checked}종목 · 마지막 확인 ${clockOf(monitor.lastCheckAt, true)}`
-                : '감시 시간대가 되고 준비된 종목이 있으면 시작합니다.'
-          }
+          description={[status.label, status.detail].filter(Boolean).join(' · ')}
         >
           <SettingsSwitch
             id="ready-signals-enabled"
@@ -206,202 +230,92 @@ function SignalSettings({
             onCheckedChange={(enabled) => save({ enabled })}
           />
         </SettingRow>
-        <SettingRow
-          label="확인 주기"
-          htmlFor="ready-signals-interval"
-          description="준비된 종목 전체의 분봉을 이 간격으로 다시 봅니다."
+        <details>
+          <summary className="cursor-pointer px-5 py-3 text-xs font-medium hover:bg-muted/30">
+            공통 설정
+            <span className="ml-3 text-[11px] font-normal text-muted-foreground">
+              {READY_SESSIONS.find((s) => s.value === settings.session)?.label} ·{' '}
+              {settings.intervalSeconds}초마다 · 재알림 {settings.cooldownMinutes}분
+              {settings.excludeAuction ? ' · 동시호가 봉 제외' : ''}
+            </span>
+          </summary>
+          <div className="divide-y divide-border/70 border-t border-border/70">
+            <SettingRow
+              label="확인 주기"
+              htmlFor="ready-signals-interval"
+              description="당일 매수 조건과 특이점을 이 간격으로 확인합니다."
+            >
+              <NativeSelect
+                id="ready-signals-interval"
+                size="sm"
+                disabled={off}
+                value={settings.intervalSeconds}
+                onChange={(event) => save({ intervalSeconds: Number(event.target.value) })}
+              >
+                {[...new Set([...SIGNAL_INTERVALS, settings.intervalSeconds])]
+                  .sort((a, b) => a - b)
+                  .map((seconds) => (
+                    <NativeSelectOption key={seconds} value={seconds}>
+                      {seconds >= 60 ? `${seconds / 60}분` : `${seconds}초`}마다
+                    </NativeSelectOption>
+                  ))}
+              </NativeSelect>
+            </SettingRow>
+            <SettingRow label="감시 시간대" htmlFor="ready-signals-session">
+              <SessionSelect
+                id="ready-signals-session"
+                value={settings.session}
+                disabled={off}
+                onChange={(session) => save({ session })}
+              />
+            </SettingRow>
+            <SettingRow
+              label="같은 신호 다시 알리기까지"
+              htmlFor="ready-signals-cooldown"
+              description="한 종목에서 같은 종류의 특이점이 이어질 때 알림이 반복되지 않게 합니다."
+            >
+              <NativeSelect
+                id="ready-signals-cooldown"
+                size="sm"
+                disabled={off}
+                value={settings.cooldownMinutes}
+                onChange={(event) => save({ cooldownMinutes: Number(event.target.value) })}
+              >
+                {[...new Set([...COOLDOWNS, settings.cooldownMinutes])]
+                  .sort((a, b) => a - b)
+                  .map((minutes) => (
+                    <NativeSelectOption key={minutes} value={minutes}>
+                      {minutes}분
+                    </NativeSelectOption>
+                  ))}
+              </NativeSelect>
+            </SettingRow>
+            <SettingRow
+              label="동시호가 봉 제외"
+              htmlFor="ready-signals-auction"
+              description="09:00 시가와 15:30 종가 동시호가 봉은 거래가 한꺼번에 몰리므로 거래량 급증으로 보지 않습니다."
+            >
+              <SettingsSwitch
+                id="ready-signals-auction"
+                checked={settings.excludeAuction}
+                disabled={off}
+                onCheckedChange={(excludeAuction) => save({ excludeAuction })}
+              />
+            </SettingRow>
+          </div>
+        </details>
+      </div>
+      <p className="settings-caption">
+        종목마다 감지 조건을 저장하세요. 당일 매수 조건을 켠 종목은 두 기준을 모두 충족한 뒤
+        알립니다.{' '}
+        <button
+          type="button"
+          className="underline underline-offset-2 hover:text-foreground"
+          onClick={onAlertSettings}
         >
-          <NativeSelect
-            id="ready-signals-interval"
-            size="sm"
-            disabled={off}
-            value={settings.intervalSeconds}
-            onChange={(event) => save({ intervalSeconds: Number(event.target.value) })}
-          >
-            {[...new Set([...SIGNAL_INTERVALS, settings.intervalSeconds])]
-              .sort((a, b) => a - b)
-              .map((seconds) => (
-                <NativeSelectOption key={seconds} value={seconds}>
-                  {seconds >= 60 ? `${seconds / 60}분` : `${seconds}초`}마다
-                </NativeSelectOption>
-              ))}
-          </NativeSelect>
-        </SettingRow>
-        <SettingRow label="감시 시간대" htmlFor="ready-signals-session">
-          <SessionSelect
-            id="ready-signals-session"
-            value={settings.session}
-            disabled={off}
-            onChange={(session) => save({ session })}
-          />
-        </SettingRow>
-        <SettingRow
-          label="같은 신호 다시 알리기까지"
-          htmlFor="ready-signals-cooldown"
-          description="한 종목에서 같은 종류의 특이점이 이어질 때 알림이 반복되지 않게 합니다."
-        >
-          <NativeSelect
-            id="ready-signals-cooldown"
-            size="sm"
-            disabled={off}
-            value={settings.cooldownMinutes}
-            onChange={(event) => save({ cooldownMinutes: Number(event.target.value) })}
-          >
-            {[...new Set([...COOLDOWNS, settings.cooldownMinutes])]
-              .sort((a, b) => a - b)
-              .map((minutes) => (
-                <NativeSelectOption key={minutes} value={minutes}>
-                  {minutes}분
-                </NativeSelectOption>
-              ))}
-          </NativeSelect>
-        </SettingRow>
-        <SettingRow
-          label="동시호가 봉 제외"
-          htmlFor="ready-signals-auction"
-          description="09:00 시가와 15:30 종가 동시호가 봉은 거래가 한꺼번에 몰리므로 거래량 급증으로 보지 않습니다."
-        >
-          <SettingsSwitch
-            id="ready-signals-auction"
-            checked={settings.excludeAuction}
-            disabled={off}
-            onCheckedChange={(excludeAuction) => save({ excludeAuction })}
-          />
-        </SettingRow>
-      </SettingsGroup>
-
-      <section className="settings-group" aria-label="감지 조건">
-        <h3 className="settings-group-title">감지 조건</h3>
-        <div className="space-y-2.5">
-          <SignalCard
-            title="거래량 급증"
-            hint="조용하던 종목에 1분 거래량이 갑자기 붙을 때"
-            enabled={settings.volumeSpike.enabled}
-            disabled={off}
-            onToggle={(enabled) => save({ volumeSpike: { ...settings.volumeSpike, enabled } })}
-          >
-            1분 거래량이 직전
-            <NumberField
-              label="비교 구간(분)"
-              value={settings.volumeSpike.window}
-              min={3}
-              max={120}
-              integer
-              suffix="분 평균의"
-              className="w-12"
-              onCommit={(window) => save({ volumeSpike: { ...settings.volumeSpike, window } })}
-            />
-            <NumberField
-              label="거래량 배수"
-              value={settings.volumeSpike.multiple}
-              min={1.5}
-              max={1000}
-              suffix="배 이상이고, 그 1분 거래대금이"
-              className="w-14"
-              onCommit={(multiple) => save({ volumeSpike: { ...settings.volumeSpike, multiple } })}
-            />
-            <NumberField
-              label="최소 1분 거래대금(억원)"
-              value={settings.volumeSpike.minAmount}
-              min={0}
-              max={100_000}
-              suffix="억 원 이상"
-              className="w-14"
-              onCommit={(minAmount) =>
-                save({ volumeSpike: { ...settings.volumeSpike, minAmount } })
-              }
-            />
-          </SignalCard>
-          <SignalCard
-            title="거래대금 집중"
-            hint="짧은 시간에 큰돈이 들어올 때"
-            enabled={settings.valueBurst.enabled}
-            disabled={off}
-            onToggle={(enabled) => save({ valueBurst: { ...settings.valueBurst, enabled } })}
-          >
-            최근
-            <NumberField
-              label="거래대금 구간(분)"
-              value={settings.valueBurst.minutes}
-              min={1}
-              max={60}
-              integer
-              suffix="분 동안 거래대금이"
-              className="w-12"
-              onCommit={(minutes) => save({ valueBurst: { ...settings.valueBurst, minutes } })}
-            />
-            <NumberField
-              label="거래대금 기준(억원)"
-              value={settings.valueBurst.amount}
-              min={0.1}
-              max={1_000_000}
-              suffix="억 원 이상"
-              className="w-16"
-              onCommit={(amount) => save({ valueBurst: { ...settings.valueBurst, amount } })}
-            />
-          </SignalCard>
-          <SignalCard
-            title="급등락"
-            hint="가격이 짧은 시간에 크게 움직일 때"
-            enabled={settings.priceMove.enabled}
-            disabled={off}
-            onToggle={(enabled) => save({ priceMove: { ...settings.priceMove, enabled } })}
-          >
-            최근
-            <NumberField
-              label="등락 구간(분)"
-              value={settings.priceMove.minutes}
-              min={1}
-              max={60}
-              integer
-              suffix="분 동안"
-              className="w-12"
-              onCommit={(minutes) => save({ priceMove: { ...settings.priceMove, minutes } })}
-            />
-            <NumberField
-              label="등락률(%)"
-              value={settings.priceMove.ratio}
-              min={0.5}
-              max={30}
-              suffix="% 이상"
-              className="w-14"
-              onCommit={(ratio) => save({ priceMove: { ...settings.priceMove, ratio } })}
-            />
-            <Segmented
-              label="등락 방향"
-              value={settings.priceMove.direction}
-              onChange={(direction) => save({ priceMove: { ...settings.priceMove, direction } })}
-              options={[
-                { value: 'up', label: '상승' },
-                { value: 'down', label: '하락' },
-                { value: 'both', label: '상승·하락' },
-              ]}
-            />
-          </SignalCard>
-          <SignalCard
-            title="당일 고가 돌파"
-            hint="한동안 넘지 못하던 당일 고가를 새로 넘을 때"
-            enabled={settings.dayHigh.enabled}
-            disabled={off}
-            onToggle={(enabled) => save({ dayHigh: { ...settings.dayHigh, enabled } })}
-          >
-            <NumberField
-              label="고가 유지 시간(분)"
-              value={settings.dayHigh.quietMinutes}
-              min={1}
-              max={390}
-              integer
-              suffix="분 이상 유지된 당일 고가를 넘으면"
-              className="w-12"
-              onCommit={(quietMinutes) => save({ dayHigh: { ...settings.dayHigh, quietMinutes } })}
-            />
-          </SignalCard>
-        </div>
-        <p className="settings-caption">
-          거래대금은 1분봉 거래량 × (시가+고가+저가+종가)/4 로 추정합니다. 한 번의 확인에서 여러
-          조건이 함께 걸리면 알림 하나로 묶어 보냅니다.
-        </p>
-      </section>
+          알림 경로 설정
+        </button>
+      </p>
     </>
   )
 }
@@ -429,7 +343,7 @@ const INCLUDES: {
 }[] = [
   { key: 'quote', label: '현재 시세', hint: '현재가·등락률·거래량·거래대금·시총' },
   { key: 'dailyStats', label: '일봉 기록', hint: '역사적 최고가, 3년 최고 거래량·상승률' },
-  { key: 'eligibility', label: '등록 조건 결과', hint: '상한가·거래대금 이력 등 충족 내역' },
+  { key: 'eligibility', label: '등록·당일 매수 조건', hint: '등록 결과와 종목별 당일 매수 기준' },
   { key: 'signals', label: '오늘 특이점', hint: '오늘 감지된 거래량 급증·급등락' },
   { key: 'news', label: '급등일보 뉴스', hint: '최근 36시간 관련 뉴스의 AI 요약' },
   { key: 'holdings', label: '보유 현황', hint: '보유 수량·평균가·평가손익' },
@@ -738,7 +652,7 @@ function AiSettings({
         title="분석 알림"
         caption={
           <>
-            주기 분석과 특이점 분석 결과만 알립니다. 직접 실행한 분석은 알리지 않고, 같은 종목은
+            당일 매수 조건을 켠 종목은 두 기준을 충족한 뒤 자동 분석 결과를 알립니다. 같은 종목은
             점수가 10점 이상 오르거나 1시간이 지나야 다시 알립니다. 알림을 어디로 보낼지는{' '}
             <button
               type="button"

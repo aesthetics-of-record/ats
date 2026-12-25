@@ -208,7 +208,11 @@ export function SettingsDialog({
               ) : section === 'principles' ? (
                 <TradingPrinciplesSettings />
               ) : section === 'ready' ? (
-                <ReadySettings setup={setup} onAlertSettings={() => setSection('alerts')} />
+                <ReadySettings
+                  setup={setup}
+                  onPrinciples={() => setSection('principles')}
+                  onAlertSettings={() => setSection('alerts')}
+                />
               ) : section === 'alerts' ? (
                 <AlertSettings onReadySettings={() => setSection('ready')} />
               ) : section === 'context' ? (

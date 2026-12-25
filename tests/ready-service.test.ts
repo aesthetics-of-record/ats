@@ -1,15 +1,20 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { type TestContext, test } from 'node:test'
 import { ReadyService } from '../src/main/ready-service.ts'
+import { WatchlistService } from '../src/main/watchlist-service.ts'
 import type { AlertInput } from '../src/shared/alerts.ts'
 import type { DailyBar, DailyResult } from '../src/shared/daily-bars.ts'
-import type { MinuteBar } from '../src/shared/market-context.ts'
-import { defaultReadyRules, defaultSignalSettings } from '../src/shared/ready.ts'
+import type { MinuteBar, MinutePeak, WatchDailyStats } from '../src/shared/market-context.ts'
+import {
+  defaultReadyRules,
+  defaultSignalConditions,
+  defaultSignalMonitor,
+} from '../src/shared/ready.ts'
 import type { StockQuote } from '../src/shared/stock-cache.ts'
-import type { WatchState, WatchStock } from '../src/shared/watchlist.ts'
+import { parseWatchCommand, type WatchState, type WatchStock } from '../src/shared/watchlist.ts'
 
 const NOW = Date.parse('2026-12-14T10:20:30+09:00')
 const TODAY = '20261214'
@@ -32,12 +37,13 @@ function daily(hot: boolean) {
   }
   return bars as DailyBar[]
 }
+/** A rising one-minute bar: opens a tick below its close. */
 function minute(clock: string, volume: number, close = 10000): MinuteBar {
   return {
     time: `${TODAY}${clock.replace(':', '')}00`,
-    open: close,
+    open: close - 10,
     high: close,
-    low: close,
+    low: close - 10,
     close,
     volume,
     complete: true,
@@ -56,7 +62,16 @@ const stock = (symbol: string, name: string, tier: WatchStock['tier']): WatchSto
   addedAt: '2026-12-01T00:00:00.000Z',
   comment: tier === 'ready' ? '전고점 돌파 대기' : '',
   tier,
-  ...(tier === 'ready' ? { readyAt: '2026-12-10T00:00:00.000Z' } : {}),
+  ...(tier === 'ready'
+    ? {
+        readyAt: '2026-12-10T00:00:00.000Z',
+        buyLimits: { yearPercent: 50, peakEok: 5 },
+        signalConditions: {
+          ...defaultSignalConditions(),
+          volumeSpike: { ...defaultSignalConditions().volumeSpike, minAmount: 3 },
+        },
+      }
+    : {}),
 })
 
 async function setup(t: TestContext) {
@@ -71,6 +86,24 @@ async function setup(t: TestContext) {
     hot: new Set(['086520']),
     minutes: {} as Record<string, MinuteBar[]>,
     alerts: [] as AlertInput[],
+    volume: 500_000,
+    stats: {
+      '086520': {
+        code: '086520',
+        state: 'ready',
+        computedAt: new Date(now).toISOString(),
+        includesToday: true,
+        maxVolume3y: { volume: 1_000_000, date: '20261110' },
+      },
+    } as Record<string, WatchDailyStats>,
+    peaks: {
+      '086520': {
+        value: 5e8,
+        time: `${TODAY}1018`,
+        size: 3,
+        checkedAt: new Date(now).toISOString(),
+      },
+    } as Record<string, MinutePeak>,
     prompts: [] as string[],
     reply:
       '{"stance":"매수 관심","score":88,"headline":"거래량 동반 돌파","urgent":true,"plan":{"entry":"12,000원 돌파"}}' as
@@ -112,11 +145,15 @@ async function setup(t: TestContext) {
               code,
               price: 10_400,
               ratio: 4,
-              volume: 1,
-              tradeValue: 1,
+              volume: env.volume,
+              tradeValue: 500e8,
+              quoteAt: new Date(now).toISOString(),
+              collectedAt: new Date(now).toISOString(),
               marketCap: 3e12,
             }) as StockQuote,
         ),
+      stats: () => env.stats,
+      peaks: () => env.peaks,
       minutes: (code) => env.minutes[code] ?? [],
       analyzer: () => ({
         run: async (_id, _config, prompt) => {
@@ -223,6 +260,35 @@ test('an anomaly of a ready stock alerts once, then stays quiet for the cooldown
   assert.equal(service.snapshot().signals.length, 0)
 })
 
+test('a day high is measured against the previous close of the quote', async (t) => {
+  // The quote is 10,400 at +4%, so the previous close was 10,000.
+  const settings = defaultSignalConditions()
+  settings.volumeSpike.enabled = false
+  settings.dayHigh = { enabled: true, quietMinutes: 10, minRatio: 5, bullishOnly: false }
+  /** A high set at 10:05 that the 10:20 bar breaks. */
+  const broken = (high: number) =>
+    spike(10_000).map((bar, index) =>
+      index === 5 ? { ...bar, high } : index === 20 ? { ...bar, high: high + 100 } : bar,
+    )
+
+  const { env, start } = await setup(t)
+  const service = await start()
+  env.stocks[0].signalConditions = settings
+  env.minutes = { '086520': broken(10_600) }
+  service.checkSignals()
+  assert.equal(env.alerts.length, 1)
+  assert.equal(env.alerts[0].title, '에코프로 · 당일 고가 돌파')
+  assert.equal(env.alerts[0].body, '당일 고가 10,600원(+6.00%) 돌파 · 15분 만의 신고가')
+
+  // A high only 3% up is not worth an alert.
+  const { env: other, start: startOther } = await setup(t)
+  const quiet = await startOther()
+  other.stocks[0].signalConditions = settings
+  other.minutes = { '086520': broken(10_300) }
+  quiet.checkSignals()
+  assert.equal(other.alerts.length, 0)
+})
+
 test('stale minute bars and switched-off signals raise nothing', async (t) => {
   const { env, start } = await setup(t)
   const service = await start()
@@ -235,9 +301,9 @@ test('stale minute bars and switched-off signals raise nothing', async (t) => {
 
   const { env: other, start: startOther } = await setup(t)
   const quiet = await startOther()
-  const settings = defaultSignalSettings()
+  const settings = defaultSignalConditions()
   settings.volumeSpike.enabled = false
-  await quiet.command({ type: 'signals', signals: settings })
+  other.stocks[0].signalConditions = settings
   other.minutes = { '086520': spike(80_000) }
   quiet.checkSignals()
   assert.equal(other.alerts.length, 0)
@@ -338,7 +404,7 @@ test('settings survive a restart, and one bad part does not reset the others', a
   const { env, start } = await setup(t)
   const service = await start()
   const rules = { ...defaultReadyRules(), match: 'any' as const }
-  const signals = { ...defaultSignalSettings(), intervalSeconds: 30, cooldownMinutes: 5 }
+  const signals = { ...defaultSignalMonitor(), intervalSeconds: 30, cooldownMinutes: 5 }
   await service.command({ type: 'rules', rules })
   await service.command({ type: 'signals', signals })
   await service.command({ type: 'ai', ai: { intervalMinutes: 15, agentId: 'claude' } })
@@ -381,4 +447,306 @@ test('a stock that leaves the ready list drops its analysis and checks', async (
   service.watchlistChanged()
   assert.equal(service.snapshot().checks['086520'], undefined)
   await assert.rejects(service.command({ type: 'analyze' }), /준비된 종목이 없습니다/)
+})
+
+test('only eligible symbols produce alerts and signal-triggered AI, without spending cooldown on blocked stocks', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  service.startAnalyzer()
+  const other = stock('000660', 'SK하이닉스', 'ready')
+  other.buyLimits = { yearPercent: 50, peakEok: 5.01 }
+  env.stocks.push(other)
+  env.stats['000660'] = { ...env.stats['086520'], code: '000660' }
+  env.peaks['000660'] = { ...env.peaks['086520'] }
+  env.minutes = { '086520': spike(80_000), '000660': spike(80_000) }
+  await service.command({ type: 'ai', ai: { enabled: true, onSignal: true } })
+  service.checkSignals()
+  await settle()
+  assert.deepEqual(
+    env.alerts.map((x) => [x.kind, x.symbol]),
+    [
+      ['signal', '086520'],
+      ['analysis', '086520'],
+    ],
+  )
+  assert.equal(service.snapshot().signals.length, 1)
+  assert.equal(env.prompts.length, 1)
+  env.peaks['000660'].value = 5.01e8
+  service.checkSignals()
+  await settle()
+  assert.deepEqual(
+    env.alerts.slice(2).map((x) => [x.kind, x.symbol]),
+    [
+      ['signal', '000660'],
+      ['analysis', '000660'],
+    ],
+  )
+})
+
+test('legacy stocks, low ratios and unavailable values are silent even with registration rules disabled', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  env.minutes = { '086520': spike(80_000) }
+  await service.command({ type: 'rules', rules: { ...defaultReadyRules(), enabled: false } })
+  delete env.stocks[0].buyLimits
+  service.checkSignals()
+  env.stocks[0].buyLimits = { yearPercent: 50, peakEok: 5 }
+  env.volume = 500_000 - 1
+  service.checkSignals()
+  env.volume = 500_000
+  env.stats['086520'].state = 'pending'
+  service.checkSignals()
+  assert.deepEqual(service.snapshot().signals, [])
+  assert.deepEqual(env.alerts, [])
+  env.stats['086520'].state = 'ready'
+  service.checkSignals()
+  assert.equal(env.alerts.length, 1)
+})
+
+test('a limit tightened while an automatic analysis is running suppresses its alert', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  service.startAnalyzer()
+  await service.command({ type: 'ai', ai: { enabled: true, onSignal: true } })
+  env.minutes = { '086520': spike(80_000) }
+  service.checkSignals()
+  env.stocks[0] = { ...env.stocks[0], buyLimits: { yearPercent: 75, peakEok: 5 } }
+  await settle()
+  assert.equal(service.snapshot().analyses['086520'].status, 'done')
+  assert.deepEqual(
+    env.alerts.map((x) => x.kind),
+    ['signal'],
+  )
+})
+
+test('disabled rules do not monitor or trigger AI, and a changed profile silences old follow-ups', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  await service.command({ type: 'ai', ai: { enabled: true, onSignal: true } })
+  env.minutes = { '086520': spike(250_000) }
+  const profile = defaultSignalConditions()
+  for (const rule of Object.values(profile)) rule.enabled = false
+  env.stocks[0].signalConditions = profile
+  service.checkSignals()
+  assert.equal(service.snapshot().monitor.watching, false)
+  assert.equal(service.snapshot().monitor.checked, 0)
+  assert.equal(env.alerts.length, 0)
+  assert.equal(env.prompts.length, 0)
+  profile.volumeSpike.enabled = true
+  service.checkSignals()
+  assert.equal(service.snapshot().analyses['086520'].status, 'queued')
+  profile.volumeSpike.minAmount = 100
+  service.startAnalyzer()
+  await settle()
+  assert.equal(env.prompts.length, 0)
+  assert.equal(service.snapshot().analyses['086520'], undefined)
+  assert.deepEqual(
+    env.alerts.map((a) => a.kind),
+    ['signal'],
+  )
+
+  const other = await setup(t)
+  const running = await other.start()
+  running.startAnalyzer()
+  await running.command({ type: 'ai', ai: { enabled: true, onSignal: true } })
+  other.env.minutes = env.minutes
+  running.checkSignals()
+  const changed = defaultSignalConditions()
+  changed.volumeSpike.enabled = false
+  other.env.stocks[0].signalConditions = changed
+  await settle()
+  assert.equal(running.snapshot().analyses['086520'].status, 'done')
+  assert.deepEqual(
+    other.env.alerts.map((a) => a.kind),
+    ['signal'],
+  )
+})
+
+test('saved stock settings drive the live monitor across a restart, edits, demotion and re-registration', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  const symbol = '086520'
+  env.minutes = { [symbol]: spike(80_000) }
+  const openList = async () => {
+    const list = new WatchlistService(
+      join(dirname(env.file), 'watchlist.json'),
+      {
+        snapshot: () => ({ connection: { configured: false } }),
+        watchRanking: async () => {
+          throw new Error('No external service allowed')
+        },
+      },
+      (state) => {
+        env.stocks = state.stocks
+        service.watchlistChanged()
+      },
+      () => NOW,
+      service.gate,
+    )
+    await list.initialize(false)
+    return list
+  }
+  const first = await openList()
+  const buyLimits = { yearPercent: 50, peakEok: 5 }
+  const profile = defaultSignalConditions()
+  const add = {
+    type: 'add',
+    tier: 'ready',
+    name: '에코프로',
+    symbol,
+    buyLimits,
+    signalConditions: profile,
+  }
+  await first.command(parseWatchCommand(add))
+  service.checkSignals()
+  assert.equal(env.alerts.length, 0)
+  assert.equal(service.snapshot().monitor.checked, 1)
+  profile.volumeSpike.minAmount = 5
+  await first.command(parseWatchCommand({ type: 'signal-conditions', symbol, conditions: profile }))
+  await first.command(
+    parseWatchCommand({
+      type: 'buy-limits',
+      limits: { [symbol]: { ...buyLimits, peakEok: 5.01 } },
+    }),
+  )
+  await first.dispose()
+  const second = await openList()
+  try {
+    service.checkSignals()
+    assert.equal(env.alerts.length, 0)
+    assert.equal(service.snapshot().monitor.checked, 0)
+    assert.deepEqual(env.stocks[0].signalConditions, profile)
+    await second.command(parseWatchCommand({ type: 'buy-limits', limits: { [symbol]: buyLimits } }))
+    service.checkSignals()
+    assert.equal(env.alerts.length, 1)
+    assert.equal(env.alerts[0].symbol, symbol)
+    await second.command(parseWatchCommand({ type: 'move', symbol, tier: 'watch' }))
+    service.checkSignals()
+    assert.equal(service.snapshot().monitor.watching, false)
+    assert.equal(env.alerts.length, 1)
+    assert.equal(env.stocks[0].signalConditions, undefined)
+    assert.throws(
+      () => parseWatchCommand({ type: 'move', symbol, tier: 'ready', buyLimits }),
+      /특이점/,
+    )
+    await second.command(
+      parseWatchCommand({
+        type: 'move',
+        symbol,
+        tier: 'ready',
+        buyLimits,
+        signalConditions: profile,
+      }),
+    )
+    service.checkSignals()
+    assert.equal(env.alerts.length, 2)
+  } finally {
+    await second.dispose()
+  }
+})
+
+test('identical live bars use the confirmed detection settings of each eligible stock only', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  const b = stock('000660', 'SK하이닉스', 'ready')
+  env.stocks.push(b)
+  env.stats['000660'] = { ...env.stats['086520'], code: '000660' }
+  env.peaks['000660'] = { ...env.peaks['086520'] }
+  env.minutes = { '086520': spike(80_000), '000660': spike(80_000) }
+  delete env.stocks[0].signalConditions
+  b.signalConditions = defaultSignalConditions()
+  service.checkSignals()
+  assert.equal(env.alerts.length, 0)
+  assert.equal(service.snapshot().monitor.checked, 1)
+  env.stocks[0].signalConditions = defaultSignalConditions()
+  env.stocks[0].signalConditions.volumeSpike.minAmount = 5
+  service.watchlistChanged()
+  service.checkSignals()
+  assert.deepEqual(
+    env.alerts.map((a) => a.symbol),
+    ['086520'],
+  )
+  b.signalConditions.volumeSpike.minAmount = 5
+  b.buyLimits = { yearPercent: 60, peakEok: 4 }
+  service.checkSignals()
+  assert.equal(env.alerts.length, 1)
+  b.buyLimits.yearPercent = 50
+  b.signalConditions.volumeSpike.enabled = false
+  service.checkSignals()
+  assert.equal(env.alerts.length, 1)
+  b.signalConditions.volumeSpike.enabled = true
+  service.checkSignals()
+  assert.deepEqual(
+    env.alerts.map((a) => a.symbol),
+    ['086520', '000660'],
+  )
+  assert.equal(service.snapshot().monitor.checked, 2)
+})
+
+test('old global thresholds never auto-enable a stock and monitor switch takes priority', async (t) => {
+  const { env, start } = await setup(t)
+  const old = await start()
+  await old.command({
+    type: 'signals',
+    signals: { ...defaultSignalMonitor(), intervalSeconds: 15 },
+  })
+  await old.dispose()
+  const saved = JSON.parse(await readFile(env.file, 'utf8'))
+  saved.settings.signals = { ...saved.settings.signals, ...env.stocks[0].signalConditions }
+  await writeFile(env.file, JSON.stringify(saved))
+  delete env.stocks[0].signalConditions
+  env.minutes = { '086520': spike(250_000) }
+  const service = await start()
+  service.checkSignals()
+  assert.equal(service.snapshot().settings.signals.intervalSeconds, 15)
+  assert.equal(service.snapshot().monitor.watching, false)
+  assert.equal(service.snapshot().signals.length, 0)
+  env.stocks[0].signalConditions = defaultSignalConditions()
+  await service.command({ type: 'signals', signals: { ...defaultSignalMonitor(), enabled: false } })
+  service.checkSignals()
+  assert.equal(env.alerts.length, 0)
+  await service.command({ type: 'signals', signals: defaultSignalMonitor() })
+  service.checkSignals()
+  assert.deepEqual(
+    env.alerts.map((a) => a.symbol),
+    ['086520'],
+  )
+})
+
+test('an explicit per-stock opt-out allows signals and AI without volume data, keeping the signal gate', async (t) => {
+  const { env, start } = await setup(t)
+  const service = await start()
+  service.startAnalyzer()
+  const other = stock('000660', 'SK하이닉스', 'ready')
+  env.stocks.push(other)
+  env.stats = {}
+  env.peaks = {}
+  env.volume = 0
+  // A declined rationale blocks buys only. It must not suppress either kind of alert.
+  env.stocks[0].rationale = {
+    day: TODAY,
+    text: '공시의 세부 사항이 불분명해 신규 매수 보류',
+    verdict: 'X',
+    savedAt: new Date(NOW).toISOString(),
+  }
+  env.minutes = { '086520': spike(80_000), '000660': spike(80_000) }
+  await service.command({ type: 'ai', ai: { enabled: true, onSignal: true } })
+  env.stocks[0].buyLimits = { enabled: false }
+  service.watchlistChanged()
+  service.checkSignals()
+  await settle()
+  assert.deepEqual(
+    env.alerts.map((a) => [a.kind, a.symbol]),
+    [
+      ['signal', '086520'],
+      ['analysis', '086520'],
+    ],
+  )
+  other.buyLimits = { enabled: false }
+  delete other.signalConditions
+  env.stocks[0].buyLimits = { yearPercent: 50, peakEok: 5 }
+  service.watchlistChanged()
+  service.checkSignals()
+  assert.equal(service.snapshot().monitor.checked, 0)
+  assert.equal(env.alerts.length, 2)
 })

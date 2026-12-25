@@ -6,6 +6,8 @@ import {
   defaultAiSettings,
   defaultCondition,
   defaultReadyRules,
+  defaultSignalConditions,
+  defaultSignalMonitor,
   defaultSignalSettings,
   describeCondition,
   detectSignals,
@@ -15,7 +17,8 @@ import {
   parseReadyCommand,
   parseReadyReply,
   parseReadyRules,
-  parseSignalSettings,
+  parseSignalConditions,
+  parseSignalMonitor,
   type ReadyDayBar,
   type ReadyRules,
   readyRejection,
@@ -264,12 +267,13 @@ test('rules are validated before they are saved', () => {
 
 // ---- Intraday signals --------------------------------------------------------------------------
 
+/** A rising one-minute bar (opens a tick below its close) unless `edit` says otherwise. */
 function minute(clock: string, close: number, volume: number, edit: Partial<MinuteBar> = {}) {
   return {
     time: `${TODAY}${clock.replace(':', '')}00`,
-    open: close,
+    open: close - 10,
     high: close,
-    low: close,
+    low: close - 10,
     close,
     volume,
     complete: true,
@@ -288,13 +292,23 @@ function run(from: string, count: number, close = 10000, volume = 10_000) {
     )
   })
 }
-const kinds = (bars: MinuteBar[], settings = defaultSignalSettings(), since?: string) =>
+// A custom profile with thresholds different from the registration presets.
+function customSignals() {
+  return {
+    ...defaultSignalMonitor(),
+    volumeSpike: { enabled: true, window: 20, multiple: 5, minAmount: 3, bullishOnly: true },
+    valueBurst: { enabled: true, minutes: 3, amount: 30, bullishOnly: true },
+    priceMove: { enabled: true, minutes: 3, ratio: 3, direction: 'up' as 'up' | 'down' | 'both' },
+    dayHigh: { enabled: false, quietMinutes: 30, minRatio: 5, bullishOnly: false },
+  }
+}
+const kinds = (bars: MinuteBar[], settings = customSignals(), since?: string) =>
   detectSignals(bars, settings, since).map((signal) => signal.kind)
 
 test('a one-minute volume spike is measured against the minutes before it', () => {
   // 1억 a minute, then 8억 in one minute.
   const bars = [...run('10:00', 20), minute('10:20', 10000, 80_000)]
-  const found = detectSignals(bars, defaultSignalSettings())
+  const found = detectSignals(bars, customSignals())
   assert.deepEqual(
     found.map((signal) => signal.kind),
     ['volumeSpike'],
@@ -310,7 +324,7 @@ test('a one-minute volume spike is measured against the minutes before it', () =
 })
 
 test('minutes without a trade count as zero; the opening is not diluted', () => {
-  const settings = defaultSignalSettings()
+  const settings = customSignals()
   settings.valueBurst.enabled = false
   // One trade twenty minutes ago, then 4억 at once.
   const sparse = detectSignals(
@@ -337,16 +351,13 @@ test('minutes without a trade count as zero; the opening is not diluted', () => 
 
 test('trade value bursts, fast moves and new day highs', () => {
   // 15억 a minute for three minutes.
-  const burst = detectSignals(run('10:00', 3, 10000, 150_000), defaultSignalSettings())
+  const burst = detectSignals(run('10:00', 3, 10000, 150_000), customSignals())
   assert.deepEqual(
     burst.map((signal) => [signal.kind, signal.value]),
     [['valueBurst', 45]],
   )
 
-  const up = detectSignals(
-    [...run('10:00', 6), minute('10:06', 10400, 10_000)],
-    defaultSignalSettings(),
-  )
+  const up = detectSignals([...run('10:00', 6), minute('10:06', 10400, 10_000)], customSignals())
   assert.deepEqual(
     up.map((signal) => [signal.kind, signal.value]),
     [['priceMove', 4]],
@@ -354,14 +365,14 @@ test('trade value bursts, fast moves and new day highs', () => {
   assert.match(up[0].text, /3분 동안 \+4\.00% 급등/)
   const falling = [...run('10:00', 6), minute('10:06', 9600, 10_000)]
   assert.deepEqual(kinds(falling), [])
-  const both = defaultSignalSettings()
+  const both = customSignals()
   both.priceMove.direction = 'both'
   const down = detectSignals(falling, both)
   assert.equal(down[0].value, -4)
   assert.match(down[0].text, /급락/)
 
-  const high = defaultSignalSettings()
-  high.dayHigh.enabled = true
+  const high = customSignals()
+  high.dayHigh = { ...high.dayHigh, enabled: true, minRatio: 0 }
   const bars = run('09:00', 60)
   bars[10] = minute('09:10', 10000, 10_000, { high: 10100 })
   assert.deepEqual(kinds([...bars, minute('10:00', 10000, 10_000, { high: 10200 })], high), [
@@ -372,13 +383,98 @@ test('trade value bursts, fast moves and new day highs', () => {
   assert.deepEqual(kinds([...bars, minute('10:00', 10000, 10_000, { high: 10200 })], high), [])
 })
 
+test('a day high counts only when it stood far enough above the previous close', () => {
+  const settings = customSignals()
+  settings.dayHigh.enabled = true
+  assert.equal(settings.dayHigh.minRatio, 5)
+  // A high of 10,300 set at 09:10 and broken at 10:00.
+  const bars = run('09:00', 60)
+  bars[10] = minute('09:10', 10000, 10_000, { high: 10300 })
+  const broken = [...bars, minute('10:00', 10000, 10_000, { high: 10400 })]
+  const found = (previousClose?: number | null, edit = settings) =>
+    detectSignals(broken, edit, undefined, previousClose).filter(
+      (signal) => signal.kind === 'dayHigh',
+    )
+  // +3% over a previous close of 10,000 is not worth an alert; +5.1% over 9,800 is.
+  assert.deepEqual(found(10000), [])
+  const [signal] = found(9800)
+  assert.equal(signal.value, 10400)
+  assert.equal(signal.text, '당일 고가 10,300원(+5.10%) 돌파 · 50분 만의 신고가')
+  // Exactly at the minimum counts; the high that was broken is measured, not the new one.
+  assert.equal(found(10300 / 1.05).length, 1)
+  assert.deepEqual(found(10400 / 1.05), [])
+  // Without a previous close the minimum cannot be checked.
+  assert.deepEqual(found(), [])
+  assert.deepEqual(found(null), [])
+  assert.deepEqual(found(0), [])
+  // No minimum: any high, and the text says how high when that is known.
+  const any = structuredClone(settings)
+  any.dayHigh.minRatio = 0
+  assert.equal(found(undefined, any)[0].text, '당일 고가 10,300원 돌파 · 50분 만의 신고가')
+  assert.match(found(10000, any)[0].text, /10,300원\(\+3\.00%\) 돌파/)
+  const strict = structuredClone(settings)
+  strict.dayHigh.minRatio = 10
+  assert.deepEqual(found(9800, strict), [])
+  assert.equal(found(9300, strict).length, 1)
+
+  // Optionally the bar that breaks the high has to be a rising candle.
+  const rising = structuredClone(any)
+  rising.dayHigh.bullishOnly = true
+  assert.equal(found(10000, rising).length, 1)
+  const wick = [...bars, minute('10:00', 10000, 10_000, { open: 10100, high: 10400 })]
+  assert.deepEqual(kinds(wick, rising), [])
+  assert.deepEqual(kinds(wick, any), ['dayHigh'])
+})
+
+test('volume spikes and value bursts fire on rising candles only, unless switched off', () => {
+  // Price moves are a separate signal.
+  const rising = customSignals()
+  rising.priceMove.enabled = false
+  const any = structuredClone(rising)
+  any.volumeSpike.bullishOnly = false
+  any.valueBurst.bullishOnly = false
+  const quiet = run('10:00', 20)
+  // 8억 in one minute on a falling bar, then on one that closed where it opened.
+  const falling = [...quiet, minute('10:20', 10000, 80_000, { open: 10100, high: 10100 })]
+  const flat = [...quiet, minute('10:20', 10000, 80_000, { open: 10000, low: 10000 })]
+  assert.deepEqual(kinds(falling, rising), [])
+  assert.deepEqual(kinds(flat, rising), [])
+  assert.deepEqual(kinds(falling, any), ['volumeSpike'])
+  assert.deepEqual(kinds(flat, any), ['volumeSpike'])
+
+  // 15억 a minute for three minutes: the three minutes are judged as one candle.
+  const bar = (clock: string, open: number, close: number) =>
+    minute(clock, close, 150_000, {
+      open,
+      high: Math.max(open, close),
+      low: Math.min(open, close),
+    })
+  const sold = [bar('10:00', 10300, 10200), bar('10:01', 10200, 10100), bar('10:02', 10100, 10000)]
+  assert.deepEqual(kinds(sold, rising), [])
+  assert.deepEqual(kinds(sold, any), ['valueBurst'])
+  // A last bar that rises inside a falling window is still a falling window…
+  const bounce = [bar('10:00', 10300, 10100), bar('10:01', 10100, 9900), bar('10:02', 9900, 10000)]
+  assert.deepEqual(kinds(bounce, rising), [])
+  // …and a small dip at the end of a rising one is still rising.
+  const dip = [bar('10:00', 10000, 10200), bar('10:01', 10200, 10400), bar('10:02', 10400, 10300)]
+  assert.deepEqual(kinds(dip, rising), ['valueBurst'])
+  // Bars older than the window do not count towards its open.
+  const late = [bar('09:50', 10500, 10400), ...dip]
+  assert.deepEqual(kinds(late, rising), ['valueBurst'])
+
+  // The two switches are independent.
+  const spikeOnly = structuredClone(rising)
+  spikeOnly.valueBurst = { ...spikeOnly.valueBurst, amount: 5, bullishOnly: false }
+  assert.deepEqual(kinds(falling, spikeOnly), ['valueBurst'])
+})
+
 test('bars that closed between two checks are still judged', () => {
   const bars = [...run('10:00', 20), minute('10:20', 10000, 80_000), minute('10:21', 10000, 10_000)]
   assert.deepEqual(kinds(bars), [])
-  assert.deepEqual(kinds(bars, defaultSignalSettings(), `${TODAY}102000`), ['volumeSpike'])
+  assert.deepEqual(kinds(bars, customSignals(), `${TODAY}102000`), ['volumeSpike'])
   // At most the last three bars, however long ago the previous check was.
   const late = [...bars, ...run('10:22', 3)]
-  assert.deepEqual(kinds(late, defaultSignalSettings(), `${TODAY}100000`), [])
+  assert.deepEqual(kinds(late, customSignals(), `${TODAY}100000`), [])
 })
 
 test('sessions follow KST weekdays', () => {
@@ -393,17 +489,86 @@ test('sessions follow KST weekdays', () => {
   assert.equal(inReadySession('always', at('2026-12-13T03:00:00')), true)
 })
 
-test('signal settings are validated as a whole', () => {
-  assert.deepEqual(parseSignalSettings(defaultSignalSettings()), defaultSignalSettings())
-  assert.throws(() => parseSignalSettings({ ...defaultSignalSettings(), intervalSeconds: 1 }))
-  assert.throws(() => parseSignalSettings({ ...defaultSignalSettings(), session: 'night' }))
-  assert.throws(() =>
-    parseSignalSettings({
-      ...defaultSignalSettings(),
-      priceMove: { ...defaultSignalSettings().priceMove, direction: 'sideways' },
-    }),
+test('the four stock presets match the supplied values, independently of the shared monitor', () => {
+  const defaults = defaultSignalConditions()
+  assert.deepEqual(defaults, {
+    volumeSpike: { enabled: true, window: 20, multiple: 4, minAmount: 20, bullishOnly: true },
+    valueBurst: { enabled: true, minutes: 3, amount: 50, bullishOnly: true },
+    priceMove: { enabled: true, minutes: 1, ratio: 4, direction: 'up' },
+    dayHigh: { enabled: true, quietMinutes: 10, minRatio: 12, bullishOnly: false },
+  })
+  assert.deepEqual(parseSignalConditions(defaults), defaults)
+  const full = defaultSignalSettings()
+  assert.deepEqual(parseSignalMonitor({ ...customSignals(), intervalSeconds: 30 }), {
+    ...defaultSignalMonitor(),
+    intervalSeconds: 30,
+  })
+  assert.deepEqual(parseSignalMonitor(full), defaultSignalMonitor())
+  assert.throws(() => parseSignalMonitor({ ...full, intervalSeconds: 1 }))
+  assert.throws(() => parseSignalMonitor({ ...full, session: 'night' }))
+  assert.throws(() => parseSignalMonitor({ enabled: true }))
+  const a = defaultSignalConditions()
+  a.priceMove.direction = 'down'
+  assert.equal(defaultSignalConditions().priceMove.direction, 'up')
+  assert.deepEqual(
+    kinds([...run('10:00', 20, 10000, 50_000), minute('10:20', 10000, 210_000)], full),
+    ['volumeSpike'],
   )
-  assert.throws(() => parseSignalSettings({ enabled: true }))
+  assert.deepEqual(
+    kinds([...run('10:00', 20, 10000, 40_000), minute('10:20', 10000, 190_000)], full),
+    [],
+  )
+  assert.deepEqual(kinds(run('10:00', 3, 10000, 170_000), full), ['valueBurst'])
+  assert.deepEqual(kinds([...run('10:00', 2), minute('10:02', 10400, 1000)], full), ['priceMove'])
+  const bars = run('10:00', 11)
+  bars[0].high = 11200
+  bars[10].high = 11300
+  assert.deepEqual(
+    detectSignals(bars, full, undefined, 10000).map((s) => s.kind),
+    ['dayHigh'],
+  )
+})
+
+test('inclusive signal boundaries keep fractional custom thresholds exact', () => {
+  const settings = defaultSignalSettings()
+  settings.priceMove.ratio = 2.3
+  const moved = (price: number) =>
+    kinds([...run('10:00', 2), minute('10:02', price, 1000)], settings)
+  assert.deepEqual(moved(10230), ['priceMove'])
+  assert.deepEqual(moved(10229), [])
+  settings.priceMove.direction = 'down'
+  assert.deepEqual(moved(9770), ['priceMove'])
+  assert.deepEqual(moved(9771), [])
+  const bars = run('10:00', 11)
+  bars[0].high = 10230
+  bars[10].high = 10240
+  settings.dayHigh.minRatio = 2.3
+  assert.equal(detectSignals(bars, settings, undefined, 10000)[0]?.kind, 'dayHigh')
+  settings.dayHigh.minRatio = 2.31
+  assert.equal(detectSignals(bars, settings, undefined, 10000).length, 0)
+})
+
+test('missing, incomplete and malformed per-stock signals cannot be silently defaulted', () => {
+  const all = defaultSignalConditions()
+  assert.throws(() => parseSignalConditions(undefined))
+  for (const [kind, rule] of Object.entries(all)) {
+    assert.throws(() => parseSignalConditions({ ...all, [kind]: undefined }))
+    for (const key of Object.keys(rule))
+      assert.throws(() => parseSignalConditions({ ...all, [kind]: { ...rule, [key]: undefined } }))
+  }
+  for (const bad of [
+    { volumeSpike: { ...all.volumeSpike, window: 2 } },
+    { valueBurst: { ...all.valueBurst, bullishOnly: 'yes' } },
+    { valueBurst: { ...all.valueBurst, amount: 0 } },
+    { valueBurst: { ...all.valueBurst, amount: 30.005 } },
+    { priceMove: { ...all.priceMove, direction: 'sideways' } },
+    { priceMove: { ...all.priceMove, minutes: 1.2 } },
+    { dayHigh: { ...all.dayHigh, minRatio: 31 } },
+    { dayHigh: { ...all.dayHigh, minRatio: -1 } },
+    { dayHigh: { ...all.dayHigh, minRatio: '5' } },
+    { dayHigh: { ...all.dayHigh, bullishOnly: 1 } },
+  ])
+    assert.throws(() => parseSignalConditions({ ...all, ...bad }))
 })
 
 // ---- AI analysis -------------------------------------------------------------------------------

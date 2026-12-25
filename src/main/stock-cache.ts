@@ -1,6 +1,8 @@
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { kstDate } from '../shared/daily-bars.ts'
+import { lastTradedDay, type TradedQuote } from '../shared/market-day.ts'
 import {
   isStockCacheInterval,
   isStockCacheIntervalSeconds,
@@ -30,6 +32,8 @@ export class StockCache {
   private revision = 0
   private indexRevision = 0
   private updatedAt?: string
+  /** Newest KST day the market was seen trading. */
+  private tradedDay?: string
   private nextRefreshAt?: string
   private error?: string
   private count = 0
@@ -131,9 +135,28 @@ export class StockCache {
       .prepare('SELECT code,name,market FROM quotes')
       .all() as unknown as StockSymbol[]
     this.count = this.quoteSymbols.length
+    this.noteTrades(
+      this.db
+        .prepare(
+          "SELECT json_extract(payload,'$.quoteAt') AS quoteAt, json_extract(payload,'$.afterHours.quoteAt') AS after FROM quotes",
+        )
+        .all()
+        .map((row) => ({
+          quoteAt: row.quoteAt as string | null,
+          afterHours: { quoteAt: row.after as string | null },
+        })),
+    )
     this.rebuildIndex()
     this.configureFundamentals()
     if (schedule && this.enabled) void this.refresh()
+  }
+  private noteTrades(quotes: Iterable<TradedQuote>) {
+    const day = lastTradedDay(quotes, this.now())
+    if (day && (!this.tradedDay || day > this.tradedDay)) this.tradedDay = day
+  }
+  /** Whether the market has traded today (KST): false overnight, on weekends and on holidays. */
+  tradedToday() {
+    return this.tradedDay === kstDate(this.now())
   }
   private configureFundamentals() {
     this.fundamentals?.configure(
@@ -469,6 +492,7 @@ export class StockCache {
       this.configureFundamentals()
     }
     this.rebuildIndex()
+    this.noteTrades(quotes.values())
     if (!catalog) this.options.onQuotes?.([...quotes.values()])
   }
   dispose(): Promise<void> {

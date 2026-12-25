@@ -46,10 +46,24 @@ export function useTrading(symbol: string, enabled: boolean, revision: number) {
     const visible = () => {
       if (!document.hidden) void load()
     }
+    // A saved per-stock toggle can remove or restore an order block between polls.
+    let previous: string | undefined
+    const unwatch = window.desktop.onWatchState((watch) => {
+      const item = watch.stocks.find((stock) => stock.symbol === symbol)
+      const key = JSON.stringify([
+        item?.tier,
+        item?.buyLimits,
+        item?.rationale?.day,
+        item?.rationale?.verdict,
+      ])
+      if (previous !== key && !document.hidden) void load()
+      previous = key
+    })
     refreshRef.current = () => void load()
     document.addEventListener('visibilitychange', visible)
     void tick()
     return () => {
+      unwatch()
       active = false
       clearTimeout(timer)
       refreshRef.current = () => {}

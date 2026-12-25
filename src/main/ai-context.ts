@@ -12,6 +12,7 @@ import {
   mentionsWatchlist,
   type WatchDailyStats,
 } from '../shared/market-context.ts'
+import { readyBuyDescription } from '../shared/ready-buy.ts'
 import type { StockQuote, StockQuotesResult } from '../shared/stock-cache.ts'
 import {
   DEFAULT_TRADING_SETTINGS,
@@ -233,7 +234,10 @@ export class AiContext {
     const labels: string[] = []
     const data: Record<string, unknown> = { mode, generatedAt, settings: state.context }
     const rules = plan.sections.has('principles')
-      ? tradingRuleLines(this.sources.tradingRules?.() ?? DEFAULT_TRADING_SETTINGS)
+      ? tradingRuleLines(
+          this.sources.tradingRules?.() ?? DEFAULT_TRADING_SETTINGS,
+          state.stocks.some((stock) => stock.tier === 'ready'),
+        )
       : []
     if (plan.sections.has('principles') && (state.principles.text.trim() || rules.length)) {
       labels.push('매매원칙')
@@ -362,6 +366,14 @@ export class AiContext {
       const lines = [
         `### ${stock.name} (${stock.symbol}) · ${stock.tier === 'ready' ? '준비된 종목' : '관찰종목'}`,
       ]
+      if (stock.tier === 'ready' && plan.sections.has('principles')) {
+        row.rationaleVerdict = stock.rationale?.verdict ?? null
+        lines.push(
+          `- 오늘의 명분: ${stock.rationale?.verdict ?? '미작성'} (O로 저장해야 매수 가능, 알림은 별도)`,
+        )
+        row.buyLimits = stock.buyLimits ?? null
+        lines.push(`- 당일 매수 조건: ${readyBuyDescription(stock.buyLimits)}`)
+      }
       if (plan.comments) {
         row.comment = stock.comment
         lines.push(
@@ -418,7 +430,7 @@ export class AiContext {
     })
     return {
       rows,
-      text: `## 관심종목 (${state.stocks.length}종목, 사용자가 직접 선택 · 준비된 종목 ${readyCount} · 관찰종목 ${state.stocks.length - readyCount})\n- 준비된 종목은 등록 조건을 통과해 매매 대상으로 올린 종목, 관찰종목은 지켜보는 종목입니다.\n${blocks.length ? blocks.join('\n\n') : '- 등록된 관심종목이 없습니다.'}`,
+      text: `## 관심종목 (${state.stocks.length}종목, 사용자가 직접 선택 · 준비된 종목 ${readyCount} · 관찰종목 ${state.stocks.length - readyCount})\n- 준비된 종목은 등록 후 당일 매수 조건을 별도로 확인하는 종목, 관찰종목은 지켜보는 종목입니다.\n${blocks.length ? blocks.join('\n\n') : '- 등록된 관심종목이 없습니다.'}`,
     }
   }
 
@@ -454,9 +466,11 @@ export class AiContext {
       `## 오늘 매매 (키움 체결 ka10076·미체결 ka10075 · 10초마다 갱신 · 체결 ${kst(account?.updated.trades)}, 미체결 ${kst(account?.updated.openOrders)} 기준)`,
     ]
     if (!account?.updated.trades && !account?.updated.openOrders) {
-      lines.push(`- 매매 정보가 아직 없습니다${account?.idle ? ` (${account.idle})` : ''}.`)
+      const reason = account?.idle ?? account?.priorSession
+      lines.push(`- 매매 정보가 아직 없습니다${reason ? ` (${reason})` : ''}.`)
       return lines.join('\n')
     }
+    if (account.priorSession) lines.push(`- 참고: ${account.priorSession}`)
     const trades = account.trades ?? []
     const totals = new Map<
       string,

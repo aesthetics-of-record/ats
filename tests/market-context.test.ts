@@ -194,7 +194,7 @@ test('daily records use all history for the high and the last three years for vo
     DAY,
   )
   assert.deepEqual(stats.allTimeHigh, { price: 500, date: '20200102' })
-  assert.deepEqual(stats.maxVolume3y, { volume: 4000, date: DAY })
+  assert.deepEqual(stats.maxVolume3y, { volume: 3000, date: '20250102' })
   assert.deepEqual(stats.maxGain3y, {
     ratio: 30,
     date: '20231128',
@@ -213,6 +213,7 @@ async function minuteSetup(t: TestContext) {
   const directory = await mkdtemp(join(tmpdir(), 'ats-minutes-'))
   const requests: string[] = []
   let now = NOW
+  let historyReady = true
   const fetcher = (async (url: string) => {
     requests.push(url)
     const nxt = url.includes('/NXT/')
@@ -263,7 +264,7 @@ async function minuteSetup(t: TestContext) {
           query.kind === 'history'
             ? [daily('20261124', 90, 50, 95), daily('20261125', 100, 40)]
             : [],
-        readiness: { state: 'ready' },
+        readiness: { state: historyReady ? 'ready' : 'queued' },
       } as never
     },
   }
@@ -287,6 +288,9 @@ async function minuteSetup(t: TestContext) {
     start,
     requests,
     queries,
+    setHistoryReady: (value: boolean) => {
+      historyReady = value
+    },
     advance: (ms: number) => {
       now += ms
     },
@@ -398,12 +402,12 @@ test('today candidates are collected once a minute for the peak only, without hi
   assert.ok(backfills.every((url) => url.includes('/005930/')))
   const state = service.snapshot()
   assert.deepEqual(Object.keys(state.minutes), ['005930'])
-  // KRX 09:00 100×10 + NXT 09:00 101×6 = 1,606 beats 08:00 and 10:00.
+  // The same integrated minute as the chart (100 + 102 + 99 + 100) / 4 × 16 = 1,604.
   assert.deepEqual(
     Object.fromEntries(
       Object.entries(state.peaks).map(([code, peak]) => [code, [peak.time, peak.value, peak.size]]),
     ),
-    { '005930': [`${DAY}0900`, 1606, 3], '900110': [`${DAY}0900`, 28000, 3] },
+    { '005930': [`${DAY}0900`, 1604, 3], '900110': [`${DAY}0900`, 28000, 3] },
   )
   assert.equal(service.watching('900110'), false)
   env.requests.length = 0
@@ -418,6 +422,29 @@ test('today candidates are collected once a minute for the peak only, without hi
   // Dropped candidates lose their peak; the day's list resets on a new day.
   service.setCandidates([])
   assert.deepEqual(Object.keys(service.snapshot().peaks), ['005930'])
+})
+
+test('cached minute peaks await live verification after restart, and partial history is retried', async (t) => {
+  const env = await minuteSetup(t)
+  env.setHistoryReady(false)
+  const service = env.start()
+  const code = '005930'
+  service.setSymbols([code])
+  await service.drain()
+  await service.refreshStats()
+  assert.equal(service.snapshot().stats[code].maxVolume3y, undefined)
+  assert.equal(service.snapshot().peaks[code].checkedAt, new Date(NOW).toISOString())
+  env.setHistoryReady(true)
+  await service.refreshStats()
+  assert.deepEqual(service.snapshot().stats[code].maxVolume3y, { date: '20261124', volume: 50 })
+  await service.dispose()
+  env.advance(60000)
+  const restarted = env.start()
+  restarted.setSymbols([code])
+  assert.equal(restarted.snapshot().peaks[code].checkedAt, '')
+  assert.equal(restarted.snapshot().peaks[code].value, 1604)
+  await restarted.drain()
+  assert.equal(restarted.snapshot().peaks[code].checkedAt, new Date(NOW + 60000).toISOString())
 })
 
 function watchState(overrides: Partial<WatchState> = {}): WatchState {

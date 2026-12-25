@@ -20,15 +20,20 @@ import {
   mergeAlertSettings,
   parseAlertSettings,
   pendingSticky,
+  type SlackBotStatus,
   type StickyPosition,
   type TelegramChat,
 } from '../shared/alerts.ts'
 import {
   ChannelError,
+  type ChannelExtras,
   discordWebhook,
   normalizeSecret,
+  normalizeSlackBot,
   secretHint,
   sendChannel,
+  sendSlackFiles,
+  slackBot,
   telegramBot,
   telegramChats,
 } from './alert-channels.ts'
@@ -64,14 +69,22 @@ export interface AlertPorts {
   /** Draws attention without taking focus (dock bounce, taskbar flash). */
   attention?: () => void
   fetcher?: typeof fetch
+  /** Chart images and trade-value lines of a stock, for chat channels. */
+  snapshot?: (symbol: string, name?: string) => Promise<ChannelExtras>
+  /** A stock whose charts a channel test shows (a ready or watched stock). */
+  sample?: () => { symbol: string; name?: string } | undefined
   changed: (state: AlertState) => void
   now?: () => number
 }
 
 type ChannelMeta = Omit<ChannelStatus, 'id' | 'configured'>
+/** Stored secrets: channel webhooks/tokens and the Slack bot token for images. */
+type SecretId = ChannelId | 'slackBot'
 
 const VERSION = 1
 const DESKTOP_TIMEOUT_MS = 6000
+/** An alert waits at most this long for its charts before going out without them. */
+const SNAPSHOT_TIMEOUT_MS = 20_000
 const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit - 1)}…` : text
 const failed = (error: unknown) =>
@@ -90,7 +103,7 @@ export class AlertCenter {
   private channels = Object.fromEntries(
     CHANNEL_IDS.map((id) => [id, { enabled: false }]),
   ) as Record<ChannelId, ChannelMeta>
-  private secrets: Partial<Record<ChannelId, string>> = {}
+  private secrets: Partial<Record<SecretId, string>> = {}
   private secure = false
   private desktopLast?: AlertDelivery
   private lastNudge = 0
@@ -131,6 +144,11 @@ export class AlertCenter {
             this.secrets[id] = normalizeSecret(id, secret)
           } catch {}
         }
+        const bot = data.secrets?.slackBot
+        if (typeof bot === 'string')
+          try {
+            this.secrets.slackBot = normalizeSlackBot(bot)
+          } catch {}
       } catch {
         // Unreadable secrets leave their channels marked as needing a reconnect.
       }
@@ -173,6 +191,16 @@ export class AlertCenter {
         ...(text(meta.lastError) ? { lastError: meta.lastError } : {}),
         ...(text(meta.lastErrorAt) ? { lastErrorAt: meta.lastErrorAt } : {}),
       }
+      const bot = meta.bot as Partial<SlackBotStatus> | undefined
+      if (id === 'slack' && bot && typeof bot === 'object' && text(bot.hint) && text(bot.channelId))
+        this.channels.slack.bot = {
+          hint: bot.hint,
+          channelId: bot.channelId,
+          ...(text(bot.label) ? { label: bot.label } : {}),
+          ...(text(bot.lastOkAt) ? { lastOkAt: bot.lastOkAt } : {}),
+          ...(text(bot.lastError) ? { lastError: bot.lastError } : {}),
+          ...(text(bot.lastErrorAt) ? { lastErrorAt: bot.lastErrorAt } : {}),
+        }
     }
   }
 
@@ -183,6 +211,7 @@ export class AlertCenter {
         const configured = Boolean(this.secrets[id])
         // A channel that was connected but whose secret could not be decrypted.
         const lost = !configured && meta.hint
+        const bot = meta.bot
         return [
           id,
           {
@@ -191,6 +220,16 @@ export class AlertCenter {
             configured,
             ...(lost
               ? { lastError: '저장된 연결 정보를 읽지 못했습니다. 다시 연결해 주세요.' }
+              : {}),
+            ...(bot
+              ? {
+                  bot: {
+                    ...bot,
+                    ...(this.secrets.slackBot
+                      ? {}
+                      : { lastError: '저장된 봇 토큰을 읽지 못했습니다. 다시 연결해 주세요.' }),
+                  },
+                }
               : {}),
           },
         ]
@@ -320,11 +359,35 @@ export class AlertCenter {
       this.lastNudge = this.now()
       this.ports.attention?.()
     }
+    const extras = this.extras(item, outputs)
     for (const channel of CHANNEL_IDS)
-      if (outputs.includes(channel)) void this.deliver(channel, item).catch(() => {})
+      if (outputs.includes(channel)) void this.deliver(channel, item, extras).catch(() => {})
     this.save()
     this.sync()
     return item
+  }
+
+  /**
+   * Charts and trade-value lines of the alert's stock, made once for every chat channel it goes
+   * to. Never fails: without them the alert goes out as text.
+   */
+  private extras(
+    item: AlertItem,
+    outputs: AlertOutput[],
+    force = false,
+  ): Promise<ChannelExtras> | undefined {
+    const snapshot = this.ports.snapshot
+    if (!snapshot || !item.symbol || (!this.settings.charts && !force)) return undefined
+    if (!outputs.some((output) => CHANNEL_IDS.includes(output as ChannelId))) return undefined
+    const name = item.target?.type === 'stock' ? item.target.name : undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<ChannelExtras>((resolve) => {
+      timer = setTimeout(() => resolve({}), SNAPSHOT_TIMEOUT_MS)
+      timer.unref?.()
+    })
+    return Promise.race([snapshot(item.symbol, name), timeout])
+      .catch(() => ({}))
+      .finally(() => clearTimeout(timer))
   }
 
   private showDesktop(item: AlertItem, silent: boolean) {
@@ -368,14 +431,46 @@ export class AlertCenter {
     }
   }
 
+  /**
+   * Posts a Slack alert with its images through the bot. Returns why it could not, so the
+   * webhook can still deliver the text.
+   */
+  private async deliverSlackBot(item: AlertItem, extras: ChannelExtras) {
+    const bot = this.channels.slack.bot
+    const token = this.secrets.slackBot
+    if (!bot || !token) return '봇이 연결되어 있지 않습니다.'
+    const at = new Date(this.now()).toISOString()
+    try {
+      await sendSlackFiles(this.fetcher, token, bot.channelId, item, extras)
+      bot.lastOkAt = at
+      delete bot.lastError
+      delete bot.lastErrorAt
+      return undefined
+    } catch (error) {
+      bot.lastError = failed(error)
+      bot.lastErrorAt = at
+      return bot.lastError
+    }
+  }
+
   /** Sends an alert to a chat channel and records the outcome on the alert and the channel. */
-  private async deliver(channel: ChannelId, item: AlertItem) {
+  private async deliver(channel: ChannelId, item: AlertItem, pending?: Promise<ChannelExtras>) {
     const secret = this.secrets[channel]
     const meta = this.channels[channel]
     let delivery: AlertDelivery
     try {
       if (!secret) throw new ChannelError(`${CHANNEL_LABELS[channel]}가 연결되어 있지 않습니다.`)
-      await sendChannel(this.fetcher, channel, secret, meta.chatId, item)
+      // A copy: the same charts go to every channel, each adding its own notes.
+      const extras: ChannelExtras = { ...((await pending) ?? {}) }
+      let sent = false
+      // A Slack webhook cannot carry files: images go through the bot when one is connected.
+      if (channel === 'slack' && extras.images?.length && meta.bot && this.secrets.slackBot) {
+        const problem = await this.deliverSlackBot(item, extras)
+        if (problem) {
+          extras.lines = [...(extras.lines ?? []), `(차트 이미지를 보내지 못했습니다: ${problem})`]
+        } else sent = true
+      }
+      if (!sent) await sendChannel(this.fetcher, channel, secret, meta.chatId, item, extras)
       delivery = { ok: true, at: new Date(this.now()).toISOString() }
       meta.lastOkAt = delivery.at
       delete meta.lastError
@@ -467,7 +562,17 @@ export class AlertCenter {
         break
       case 'disconnect':
         delete this.secrets[command.channel]
+        // The Slack bot only adds images to the webhook's alerts.
+        if (command.channel === 'slack') delete this.secrets.slackBot
         this.channels[command.channel] = { enabled: false }
+        await this.saveSecrets()
+        break
+      case 'slack-bot':
+        await this.connectSlackBot(command.token, command.channelId)
+        break
+      case 'slack-bot-disconnect':
+        delete this.secrets.slackBot
+        delete this.channels.slack.bot
         await this.saveSecrets()
         break
     }
@@ -492,14 +597,55 @@ export class AlertCenter {
       return
     }
     if (!this.secrets[output]) throw new Error(`${CHANNEL_LABELS[output]}를 먼저 연결해 주세요.`)
-    await this.deliver(
+    const item = this.message(
       output,
-      this.message(
-        output,
-        'ATS 알림 테스트',
-        '이 메시지가 보이면 연결이 정상입니다. 준비된 종목 특이점과 AI 분석 알림이 이곳으로 옵니다.',
-      ),
+      'ATS 알림 테스트',
+      '이 메시지가 보이면 연결이 정상입니다. 준비된 종목 특이점과 AI 분석 알림이 이곳으로 옵니다.',
     )
+    // With charts on, the test shows what a stock alert carries, using a stock the user follows.
+    const sample = this.settings.charts ? this.ports.sample?.() : undefined
+    if (sample) {
+      item.body += `\n예시 종목: ${sample.name ?? sample.symbol}`
+      item.symbol = sample.symbol
+      if (sample.name) item.target = { type: 'stock', symbol: sample.symbol, name: sample.name }
+    }
+    await this.deliver(output, item, this.extras(item, [output]))
+  }
+
+  /**
+   * Connects the Slack bot that posts chart images. The token is checked first, then a sample
+   * stock's charts are posted to prove the bot may upload to the channel.
+   */
+  private async connectSlackBot(value: string, channelId: string) {
+    if (!this.secrets.slack) throw new Error('Slack 웹훅을 먼저 연결해 주세요.')
+    const token = normalizeSlackBot(value)
+    if (!(await this.ports.cipher.available().catch(() => false)))
+      throw new Error('OS 보안 저장소를 사용할 수 없어 연결 정보를 안전하게 저장할 수 없습니다.')
+    const label = await slackBot(this.fetcher, token)
+    const sample = this.ports.sample?.()
+    let lastOkAt: string | undefined
+    if (sample) {
+      const item = this.message(
+        'slack',
+        'ATS 차트 첨부가 연결되었습니다',
+        `앞으로 종목 알림에 일봉·월봉·3분봉 차트를 함께 보냅니다. 예시 종목: ${sample.name ?? sample.symbol}`,
+      )
+      item.symbol = sample.symbol
+      if (sample.name) item.target = { type: 'stock', symbol: sample.symbol, name: sample.name }
+      const extras = (await this.extras(item, ['slack'], true)) ?? {}
+      if (extras.images?.length) {
+        await sendSlackFiles(this.fetcher, token, channelId, item, extras)
+        lastOkAt = new Date(this.now()).toISOString()
+      }
+    }
+    this.secrets.slackBot = token
+    this.channels.slack.bot = {
+      hint: secretHint(token),
+      label,
+      channelId,
+      ...(lastOkAt ? { lastOkAt } : {}),
+    }
+    await this.saveSecrets()
   }
 
   private async connect(channel: ChannelId, value: string, chatId?: string) {

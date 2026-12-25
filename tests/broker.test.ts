@@ -17,6 +17,7 @@ import { KiwoomClient, tokenExpiry } from '../src/main/broker/kiwoom.ts'
 import { BrokerService } from '../src/main/broker/service.ts'
 import type { Cipher, Credentials } from '../src/main/broker/vault.ts'
 import { BrokerError, parseBrokerCommand, parseBrokerQuery } from '../src/shared/broker.ts'
+import type { TradingSettingsInput } from '../src/shared/trading-settings.ts'
 
 const runFile = promisify(execFile)
 const require = createRequire(import.meta.url)
@@ -65,6 +66,7 @@ function brokerMock() {
   let orderResponse: (() => Response) | undefined
   let remaining = '3'
   let invalidOrders = false
+  let openSide = '+매수'
   let incomplete = false
   let expired = 0
   let repeatedExpiry = false
@@ -96,7 +98,7 @@ function brokerMock() {
               {
                 stk_cd: 'A005930',
                 ord_no: '1234567',
-                io_tp_nm: '+매수',
+                io_tp_nm: openSide,
                 ord_pric: '71000',
                 ord_qty: '5',
                 oso_qty: remaining,
@@ -202,6 +204,9 @@ function brokerMock() {
     tokens: () => tokenCount,
     remaining: (value: string) => {
       remaining = value
+    },
+    openSide: (side: string) => {
+      openSide = side
     },
     invalidOrders: () => {
       invalidOrders = true
@@ -752,9 +757,9 @@ test('symbol and buy-time rules reject new manual and agent orders before they r
   const { create, mock, directory } = await setup(t)
   const service = await create()
   await service.command(realKeys)
-  const settings = {
+  const settings: Pick<TradingSettingsInput, 'pyramiding' | 'symbols' | 'buyWindow'> = {
     pyramiding: { enabled: false, maxBuyPercent: 25 },
-    symbols: { buy: 'watchlist' as const, sell: 'watchlist' as const },
+    symbols: { buy: 'watchlist', sell: 'watchlist' },
     buyWindow: { enabled: false, start: '09:00', end: '15:20' },
   }
   let watch: { stocks: string[]; ready: string[]; candidates: string[] } | undefined = {
@@ -830,6 +835,21 @@ test('symbol and buy-time rules reject new manual and agent orders before they r
     'accepted',
   )
   assert.equal(sent(), 3)
+  // 10:00 is now the start of the second interval. Both a new buy and a correction can pass.
+  settings.buyWindow = {
+    enabled: true,
+    start: '08:00',
+    end: '09:00',
+    additional: [{ start: '10:00', end: '10:15' }],
+  }
+  assert.equal((await service.tradingState('000660')).blocked?.buy, undefined)
+  assert.equal((await service.submitOrder({ ...order, requestId: id(51) })).status, 'accepted')
+  assert.equal(
+    (await service.submitOrder({ ...change, kind: 'modify', price: '72000', requestId: id(52) }))
+      .status,
+    'accepted',
+  )
+  assert.equal(sent(), 5)
   // Forced sells skip the symbol scope (000660 is outside the sell scope) and go out at market.
   watch = { stocks: ['005930'], ready: [], candidates: [] }
   const forced = await service.forceSell('000660', 3, id(48))
@@ -1031,4 +1051,120 @@ test('modify and cancel revalidate remaining quantity and original venue before 
     'rejected',
   )
   await assert.rejects(service.submitOrder({ ...cancel, quantity: '0' }))
+})
+
+test('manual and API cash and credit orders recheck ready conditions before transmission, with exits and cancels allowed', async (t) => {
+  const { create, mock } = await setup(t)
+  const service = await create()
+  await service.command(realKeys)
+  const symbol = '005930'
+  const settings = {
+    pyramiding: { enabled: false, maxBuyPercent: 25 },
+    symbols: { buy: 'any' as const, sell: 'any' as const },
+    buyWindow: { enabled: false, start: '09:00', end: '15:20' },
+  }
+  let verdict: 'O' | 'X' | undefined
+  let status: 'below' | 'passed' | 'pending' | 'unset' = 'below'
+  let available = false
+  let reads = 0
+  const watch = {
+    stocks: [symbol],
+    ready: [symbol],
+    rationaleAt: () => verdict,
+    candidates: [],
+    readyBuy: () => {
+      reads++
+      return { status, reason: '당일 거래대금 미달' }
+    },
+  }
+  service.setTradingRules({
+    settings: () => settings,
+    watch: () => (available ? watch : undefined),
+  })
+  let sequence = 600
+  const id = () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, '0')}`
+  const orders = () =>
+    mock.calls.filter((call) => /^kt1000/.test(call.headers.get('api-id') ?? '')).length
+  const buy = { symbol, venue: 'SOR', side: 'buy', quantity: '1', price: '71000' }
+  const change = { symbol, venue: 'SOR', originalOrderNumber: '1234567', quantity: '1' }
+  const apiBuy = (apiId: string, stk_cd = symbol) =>
+    service.submitApiOrder({
+      apiId,
+      confirmed: true,
+      requestId: id(),
+      body: { dmst_stex_tp: 'KRX', stk_cd, ord_qty: '1', ord_uv: '71000', trde_tp: '0' },
+    })
+  const error = (code: string) => (err: Error & { code?: string }) => err.code === code
+  await assert.rejects(service.submitOrder({ ...buy, requestId: id() }), error('READY_BUY_PENDING'))
+  available = true
+  assert.deepEqual(Object.keys((await service.tradingState(symbol)).blocked ?? {}), ['buy'])
+  status = 'passed'
+  for (const decision of [undefined, 'X'] as const) {
+    verdict = decision
+    await assert.rejects(service.submitOrder({ ...buy, requestId: id() }), /오늘의 명분/)
+    for (const apiId of ['kt10000', 'kt10006']) await assert.rejects(apiBuy(apiId), /오늘의 명분/)
+    assert.equal(
+      (await service.submitOrder({ ...change, kind: 'modify', price: '72000', requestId: id() }))
+        .errorCode,
+      'READY_BUY_REQUIRED',
+    )
+  }
+  verdict = 'O'
+  for (const outcome of ['unset', 'below', 'pending'] as const) {
+    status = outcome
+    const expected = outcome === 'pending' ? 'READY_BUY_PENDING' : 'READY_BUY_REQUIRED'
+    await assert.rejects(service.submitOrder({ ...buy, requestId: id() }), error(expected))
+    for (const apiId of ['kt10000', 'kt10006']) await assert.rejects(apiBuy(apiId), error(expected))
+    const modify = await service.submitOrder({
+      ...change,
+      kind: 'modify',
+      price: '72000',
+      requestId: id(),
+    })
+    assert.equal(modify.errorCode, expected)
+    for (const apiId of ['kt10002', 'kt10008']) {
+      const modified = await service.submitApiOrder({
+        apiId,
+        confirmed: true,
+        requestId: id(),
+        body: {
+          dmst_stex_tp: 'SOR',
+          orig_ord_no: '1234567',
+          stk_cd: symbol,
+          mdfy_qty: '1',
+          mdfy_uv: '72000',
+        },
+      })
+      assert.equal(modified.errorCode, expected)
+    }
+  }
+  mock.openSide('')
+  assert.equal(
+    (await service.submitOrder({ ...change, kind: 'modify', price: '72000', requestId: id() }))
+      .errorCode,
+    'ORDER_CHANGED',
+  )
+  mock.openSide('+매수')
+  status = 'passed'
+  reads = 0
+  watch.readyBuy = () => ({ status: ++reads === 1 ? 'passed' : 'below', reason: '조건 변경' })
+  assert.equal(
+    (await service.submitOrder({ ...buy, requestId: id() })).errorCode,
+    'READY_BUY_REQUIRED',
+  )
+  reads = 0
+  assert.equal((await apiBuy('kt10000')).errorCode, 'READY_BUY_REQUIRED')
+  assert.equal(orders(), 0)
+  assert.equal(
+    (await service.submitOrder({ ...change, kind: 'cancel', requestId: id() })).status,
+    'accepted',
+  )
+  assert.equal(
+    (await service.submitOrder({ ...buy, side: 'sell', requestId: id() })).status,
+    'accepted',
+  )
+  watch.readyBuy = () => ({ status: 'passed', reason: '조건 충족' })
+  assert.equal((await service.submitOrder({ ...buy, requestId: id() })).status, 'accepted')
+  assert.equal((await apiBuy('kt10000')).status, 'accepted')
+  assert.equal(orders(), 4)
 })

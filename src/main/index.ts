@@ -19,6 +19,7 @@ import { type AppInfo, type ChatCommand, IPC_CHANNELS } from '../shared/desktop'
 import type { ContextMode } from '../shared/market-context'
 import { parseModelProbe, parseNewsCommand } from '../shared/news'
 import { parseReadyCommand, parseReadyRules } from '../shared/ready'
+import { checkReadyBuy } from '../shared/ready-buy'
 import { parseLiveSelection } from '../shared/realtime'
 import type { StockSymbol } from '../shared/stock-cache'
 import { forceSellActive, kstClock } from '../shared/trading-settings'
@@ -34,6 +35,7 @@ import { installTradingTools } from './broker/agent-tools'
 import { BrokerBridge } from './broker/bridge'
 import { RealtimeMarket } from './broker/realtime'
 import { BrokerService } from './broker/service'
+import { ChartRenderer } from './chart-renderer'
 import { ArtifactDocuments, ChatBrowser } from './chat-preview'
 import { ChatService } from './chat-service'
 import { ChatStore } from './chat-store'
@@ -44,6 +46,7 @@ import { NewsAnalyzer } from './news-analyzer'
 import { NewsService } from './news-service'
 import { ReadyService } from './ready-service'
 import { StockCache } from './stock-cache'
+import { StockSnapshots } from './stock-snapshot'
 import { TradingSettingsService } from './trading-settings'
 import { WatchMarketService } from './watch-market'
 import { WatchlistService } from './watchlist-service'
@@ -73,6 +76,7 @@ let newsService: NewsService | undefined
 let readyService: ReadyService | undefined
 let alertCenter: AlertCenter | undefined
 let alertWindow: AlertWindow | undefined
+let chartRenderer: ChartRenderer | undefined
 let mainWindow: BrowserWindow | undefined
 let chatBrowser: ChatBrowser | undefined
 const artifactDocuments = new ArtifactDocuments()
@@ -421,6 +425,24 @@ app.whenReady().then(async () => {
     anchor: () => mainWindow,
   })
   alertWindow = stickyWindow
+  // Charts attached to stock alerts in chat channels, drawn from the local caches only.
+  const renderer = new ChartRenderer()
+  chartRenderer = renderer
+  const snapshots = new StockSnapshots({
+    daily: {
+      query: (input) =>
+        dailyService ? dailyService.query(input) : Promise.reject(new Error('일봉 저장소 준비 중')),
+    },
+    quote: (code) => {
+      try {
+        return stockCache?.quotes([code]).data[0]
+      } catch {
+        return undefined
+      }
+    },
+    minutes: (code, day) => watchMarket?.bars(code, 'KRX_NXT', day) ?? [],
+    render: (svg) => renderer.render(svg),
+  })
   const alerts: AlertCenter = new AlertCenter({
     file: join(app.getPath('userData'), 'alerts.json'),
     secretsFile: join(app.getPath('userData'), 'alert-channels.enc'),
@@ -439,6 +461,15 @@ app.whenReady().then(async () => {
       if (process.platform === 'darwin') app.dock?.bounce('informational')
       else if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFocused())
         mainWindow.flashFrame(true)
+    },
+    snapshot: (symbol, name) => snapshots.take(symbol, name),
+    // A channel test shows the charts of a ready stock, else a watched one, else 삼성전자.
+    sample: () => {
+      const stocks = watchlistService?.snapshot()?.stocks ?? []
+      const stock = stocks.find((item) => item.tier === 'ready') ?? stocks[0]
+      return stock
+        ? { symbol: stock.symbol, name: stock.name }
+        : { symbol: '005930', name: '삼성전자' }
     },
     changed: (state) => {
       sendMain(IPC_CHANNELS.alertChanged, state)
@@ -488,6 +519,9 @@ app.whenReady().then(async () => {
   accountMonitor = new AccountMonitor(
     join(app.getPath('userData'), 'broker', 'account-snapshot.json'),
     brokerService,
+    Date.now,
+    undefined,
+    () => stockCache?.tradedToday() ?? false,
   )
   await accountMonitor.initialize()
   const account = accountMonitor
@@ -541,12 +575,35 @@ app.whenReady().then(async () => {
     },
   )
   await tradingSettings.initialize()
+  const watchStartedAt = new Date().toISOString()
+  let watchLoaded = false
   const watchScope = () => {
+    if (!watchLoaded) return undefined
     const state = watchlistService?.snapshot()
     return (
       state && {
         stocks: state.stocks.map((stock) => stock.symbol),
         ready: readySymbols(state.stocks),
+        readySince: Object.fromEntries(
+          state.stocks.map((stock) => [
+            stock.symbol,
+            stock.buyLimitsSetAt ??
+              (stock.buyLimits ? (stock.readyAt ?? stock.addedAt) : watchStartedAt),
+          ]),
+        ),
+        rationaleAt: (symbol: string, placedAt?: string) =>
+          watchlistService?.rationaleAt(symbol, placedAt),
+        readyBuy: (symbol: string) => {
+          const stock = state.stocks.find((item) => item.symbol === symbol)
+          const market = watchMarket?.snapshot()
+          return checkReadyBuy(
+            stock ?? { symbol },
+            quotes.quote(symbol).quote,
+            market?.stats[symbol],
+            market?.peaks[symbol],
+            Date.now(),
+          )
+        },
         candidates: todayCandidates(state),
       }
     )
@@ -579,6 +636,7 @@ app.whenReady().then(async () => {
       brokerService.forceSell(symbol, quantity, requestId, route),
     nxt: (symbol) => brokerService.nxtTradable(symbol),
     sentByApp: (orderNumber) => brokerService.sentByApp(orderNumber),
+    tradedToday: () => quotes.tradedToday(),
     sending: () => brokerService.sending(),
     changed: (state) => sendMain(IPC_CHANNELS.forceSellChanged, state),
     // A forced market sell moves money without a click, so it always raises an alert.
@@ -613,7 +671,7 @@ app.whenReady().then(async () => {
     const weekday = new Date(now + 9 * 3_600_000).getUTCDay()
     const clock = kstClock(now)
     const needed =
-      forceSellActive(tradingSettings.snapshot()) &&
+      forceSellActive(tradingSettings.snapshot(), Boolean(watchScope()?.ready.length)) &&
       weekday >= 1 &&
       weekday <= 5 &&
       clock >= '08:00' &&
@@ -870,11 +928,15 @@ app.whenReady().then(async () => {
     watchlist: () => watchlistService?.snapshot(),
     daily: { query: (input) => daily.query(input) },
     quotes: (codes) => {
-      try {
-        return codes.length ? quotes.quotes(codes).data : []
-      } catch {
-        return []
+      const data = []
+      for (let i = 0; i < codes.length; i += 200) {
+        try {
+          data.push(...quotes.quotes(codes.slice(i, i + 200)).data)
+        } catch {
+          // A failed batch remains blocked without suppressing the other stocks.
+        }
       }
+      return data
     },
     minutes: (code) => watchMarket?.bars(code) ?? [],
     stats: () => watchMarket?.snapshot().stats ?? {},
@@ -933,10 +995,18 @@ app.whenReady().then(async () => {
     ready.gate,
   )
   await watchlistService.initialize()
+  watchLoaded = true
+  keepAwake()
   ready.start()
   ipcMain.handle(IPC_CHANNELS.watchState, (event) => {
     assertTrusted(event)
     return watchlistService?.snapshot()
+  })
+  ipcMain.handle(IPC_CHANNELS.rationaleHistory, (event, symbol: unknown) => {
+    assertTrusted(event)
+    if (typeof symbol !== 'string' || !/^[A-Z0-9]{6}$/.test(symbol))
+      throw new Error('종목코드를 확인해 주세요.')
+    return watchlistService?.rationaleHistory(symbol) ?? []
   })
   ipcMain.handle(IPC_CHANNELS.watchCommand, (event, value: unknown) => {
     assertTrusted(event)
@@ -983,6 +1053,7 @@ app.on('before-quit', (event) => {
     .then(() => readyService?.dispose())
     .then(() => alertCenter?.dispose())
     .then(() => alertWindow?.dispose())
+    .then(() => chartRenderer?.dispose())
     .then(() => {
       globalMarket?.dispose()
       return Promise.all([watchMarket?.dispose(), accountMonitor?.dispose()]).then(() =>

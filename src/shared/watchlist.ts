@@ -1,4 +1,7 @@
 import { type ContextSettings, parseContextSettings } from './market-context.ts'
+import { parseRationale, type Rationale, type RationaleInput } from './rationale.ts'
+import { parseSignalConditions, type ReadySignalConditions } from './ready.ts'
+import { parseReadyBuyLimits, type ReadyBuyLimits } from './ready-buy.ts'
 
 export const STOCK_COMMENT_LIMIT = 5_000
 export const NOTE_LIMIT = 20_000
@@ -6,8 +9,8 @@ export const CANDIDATE_RANK_LIMIT = 5
 export const CANDIDATE_INTERVAL = 30_000
 
 /**
- * The two manual lists: 관찰종목 (`watch`, under observation) and 준비된 종목 (`ready`, cleared for
- * trading after passing the registration rules). Candidates are collected automatically.
+ * The two manual lists: 관찰종목 (`watch`, under observation) and 준비된 종목 (`ready`, subject to
+ * separate registration and daily buy conditions). Candidates are collected automatically.
  */
 export type WatchTier = 'watch' | 'ready'
 export const WATCH_TIERS: WatchTier[] = ['ready', 'watch']
@@ -27,6 +30,49 @@ export interface WatchStock {
   tier: WatchTier
   /** When it entered the ready list. */
   readyAt?: string
+  /** User-defined order within the current tier. New entries follow manually placed rows. */
+  listPosition?: number
+  /** Required for new ready entries. Older entries cannot buy until configured. */
+  buyLimits?: ReadyBuyLimits
+  buyLimitsSetAt?: string
+  /** Read-only projection of today's saved decision for the current ready registration. */
+  rationale?: Rationale
+  /** Only explicitly confirmed conditions enable monitoring. */
+  signalConditions?: ReadySignalConditions
+}
+
+/** Preserve the original registration order until the user moves a row. */
+export function stocksInTier(stocks: WatchStock[], tier: WatchTier) {
+  const stamp = (item: WatchStock) => item.readyAt ?? item.addedAt
+  return stocks
+    .filter((item) => item.tier === tier)
+    .sort(
+      (a, b) =>
+        (a.listPosition ?? Infinity) - (b.listPosition ?? Infinity) ||
+        stamp(a).localeCompare(stamp(b)),
+    )
+}
+
+export type WatchReorder = {
+  type: 'reorder'
+  tier: WatchTier
+  symbol: string
+  target: string
+  edge: 'before' | 'after'
+}
+
+/** Apply to a draft of the latest list so a stale drag cannot change membership or settings. */
+export function reorderWatchStocks(stocks: WatchStock[], command: WatchReorder) {
+  const list = stocksInTier(stocks, command.tier)
+  const source = list.findIndex((item) => item.symbol === command.symbol)
+  if (source < 0) throw new Error('순서를 바꿀 종목을 찾지 못했습니다.')
+  const [moved] = list.splice(source, 1)
+  const target = list.findIndex((item) => item.symbol === command.target)
+  if (target < 0) throw new Error('같은 목록 안에서만 순서를 바꿀 수 있습니다.')
+  list.splice(target + (command.edge === 'after' ? 1 : 0), 0, moved)
+  list.forEach((item, index) => {
+    item.listPosition = index
+  })
 }
 
 /** Codes on the ready list. */
@@ -82,16 +128,35 @@ export interface WatchState {
 }
 
 export type WatchCommand =
+  | WatchReorder
   /**
    * Adds a stock to a list (관찰종목 by default). Entering the ready list runs the registration
    * rules; `force` registers a stock that fails them when the rules only warn.
    */
-  | { type: 'add'; symbol: string; name: string; tier?: WatchTier; force?: boolean }
+  | {
+      type: 'add'
+      symbol: string
+      name: string
+      tier?: WatchTier
+      force?: boolean
+      buyLimits?: ReadyBuyLimits
+      signalConditions?: ReadySignalConditions
+    }
   /** Moves a listed stock between 관찰종목 and 준비된 종목. */
-  | { type: 'move'; symbol: string; tier: WatchTier; force?: boolean }
+  | {
+      type: 'move'
+      symbol: string
+      tier: WatchTier
+      force?: boolean
+      buyLimits?: ReadyBuyLimits
+      signalConditions?: ReadySignalConditions
+    }
+  | { type: 'signal-conditions'; symbol: string; conditions: ReadySignalConditions }
+  | { type: 'buy-limits'; limits: Record<string, ReadyBuyLimits> }
   /** Moves every ready stock back to 관찰종목. */
   | { type: 'reset-ready' }
   | { type: 'remove'; symbol: string }
+  | ({ type: 'rationale'; symbol: string } & RationaleInput)
   | { type: 'comment'; symbol: string; text: string }
   | { type: 'market-note' | 'principles'; text: string }
   | { type: 'collect'; enabled: boolean }
@@ -117,18 +182,58 @@ export function parseWatchCommand(value: unknown): WatchCommand {
     return { type: 'context', settings: parseContextSettings(command.settings) }
   if (command.type === 'market-note' || command.type === 'principles')
     return { type: command.type, text: text(command.text, NOTE_LIMIT) }
+  if (command.type === 'buy-limits') {
+    if (!command.limits || typeof command.limits !== 'object' || Array.isArray(command.limits))
+      throw new Error('종목별 당일 매수 조건을 확인해 주세요.')
+    const entries = Object.entries(command.limits)
+    if (!entries.length || entries.some(([code]) => !SYMBOL.test(code)))
+      throw new Error('당일 매수 조건을 적용할 종목을 확인해 주세요.')
+    return {
+      type: 'buy-limits',
+      limits: Object.fromEntries(
+        entries.map(([code, value]) => [code, parseReadyBuyLimits(value)]),
+      ),
+    }
+  }
   const symbol = typeof command.symbol === 'string' ? command.symbol.trim().toUpperCase() : ''
   if (!SYMBOL.test(symbol)) throw new Error('종목코드를 확인해 주세요.')
+  if (command.type === 'rationale') return { type: 'rationale', symbol, ...parseRationale(command) }
+  if (command.type === 'signal-conditions')
+    return {
+      type: 'signal-conditions',
+      symbol,
+      conditions: parseSignalConditions(command.conditions),
+    }
   if (command.type === 'remove') return { type: 'remove', symbol }
   const tier = command.tier
   if (tier !== undefined && tier !== 'watch' && tier !== 'ready')
     throw new Error('목록을 확인해 주세요.')
+  if (command.type === 'reorder') {
+    const target = typeof command.target === 'string' ? command.target.trim().toUpperCase() : ''
+    const edge = command.edge
+    if (
+      !tier ||
+      !SYMBOL.test(target) ||
+      target === symbol ||
+      (edge !== 'before' && edge !== 'after')
+    )
+      throw new Error('목록과 이동할 위치를 확인해 주세요.')
+    return { type: 'reorder', symbol, target, tier, edge }
+  }
   if (command.force !== undefined && typeof command.force !== 'boolean')
     throw new Error('잘못된 관심종목 요청입니다.')
-  const force = command.force === true ? { force: true } : {}
+  const registration = {
+    ...(command.force === true ? { force: true } : {}),
+    ...(tier === 'ready'
+      ? {
+          buyLimits: parseReadyBuyLimits(command.buyLimits),
+          signalConditions: parseSignalConditions(command.signalConditions),
+        }
+      : {}),
+  }
   if (command.type === 'move') {
     if (!tier) throw new Error('목록을 확인해 주세요.')
-    return { type: 'move', symbol, tier, ...force }
+    return { type: 'move', symbol, tier, ...registration }
   }
   if (command.type === 'comment')
     return { type: 'comment', symbol, text: text(command.text, STOCK_COMMENT_LIMIT) }
@@ -136,7 +241,7 @@ export function parseWatchCommand(value: unknown): WatchCommand {
     const name = typeof command.name === 'string' ? command.name.trim() : ''
     if (!name || name.length > 100 || /\p{Cc}/u.test(name))
       throw new Error('종목명을 확인해 주세요.')
-    return { type: 'add', symbol, name, ...(tier ? { tier } : {}), ...force }
+    return { type: 'add', symbol, name, ...(tier ? { tier } : {}), ...registration }
   }
   throw new Error('잘못된 관심종목 요청입니다.')
 }

@@ -68,6 +68,7 @@ export interface WatchDailyStats {
   lastDate?: string
   includesToday: boolean
   allTimeHigh?: { price: number; date: string }
+  /** Highest completed daily volume in the preceding three calendar years, excluding today. */
   maxVolume3y?: { volume: number; date: string }
   maxGain3y?: { ratio: number; date: string; close: number; previousClose: number }
   today?: { close: number | null; volume: number | null; ratio: number | null }
@@ -83,6 +84,7 @@ export interface MinutePeak {
   time: string
   /** Bucket size in minutes. */
   size: number
+  /** Oldest current-day venue refresh, empty until both venue requests succeed. */
   checkedAt: string
 }
 export interface WatchMarketState {

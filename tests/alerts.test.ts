@@ -6,9 +6,13 @@ import { type TestContext, test } from 'node:test'
 import { AlertCenter, type AlertPorts } from '../src/main/alert-center.ts'
 import {
   ChannelError,
+  type ChannelImage,
   channelRequest,
   normalizeSecret,
+  normalizeSlackBot,
   sendChannel,
+  sendSlackFiles,
+  slackBot,
   telegramChats,
 } from '../src/main/alert-channels.ts'
 import {
@@ -224,19 +228,45 @@ test('channel requests escape alert text and never ping anyone', () => {
   assert.ok(String(channelRequest('telegram', TOKEN, '1', long).body.text).length <= 3500)
 })
 
+interface Call {
+  url: string
+  init?: RequestInit
+  /** A JSON body. */
+  body?: Record<string, unknown>
+  /** A multipart body (uploads). */
+  form?: FormData
+  /** A form-encoded body (Slack Web API). */
+  params?: URLSearchParams
+}
+function record(calls: Call[], input: Parameters<typeof fetch>[0], init?: RequestInit) {
+  calls.push({
+    url: String(input),
+    init,
+    ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}),
+    ...(init?.body instanceof FormData ? { form: init.body } : {}),
+    ...(init?.body instanceof URLSearchParams ? { params: init.body } : {}),
+  })
+}
 /** A fetch that answers from a queue and records what was asked. */
 function fakeFetch(...answers: (Response | Error)[]) {
-  const calls: { url: string; init?: RequestInit; body?: Record<string, unknown> }[] = []
+  const calls: Call[] = []
   const fetcher = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
-    calls.push({
-      url: String(input),
-      init,
-      ...(typeof init?.body === 'string' ? { body: JSON.parse(init.body) } : {}),
-    })
+    record(calls, input, init)
     const answer = answers.length > 1 ? answers.shift() : answers[0]
     if (!answer) throw new Error('no answer queued')
     if (answer instanceof Error) throw answer
     return answer.clone()
+  }) as typeof fetch
+  return { fetcher, calls }
+}
+/** A fetch that answers by URL, for flows whose calls interleave. */
+function routedFetch(route: (url: string, call: Call) => Response | Error) {
+  const calls: Call[] = []
+  const fetcher = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    record(calls, input, init)
+    const answer = route(String(input), calls[calls.length - 1])
+    if (answer instanceof Error) throw answer
+    return answer
   }) as typeof fetch
   return { fetcher, calls }
 }
@@ -348,6 +378,10 @@ async function harness(
     directory?: string
     /** Centers sharing the directory, disposed before it is removed. */
     centers?: AlertCenter[]
+    /** Answers by URL instead of from the queue. */
+    route?: (url: string, call: Call) => Response | Error
+    snapshot?: AlertPorts['snapshot']
+    sample?: AlertPorts['sample']
   } = {},
 ): Promise<Harness> {
   const directory = options.directory ?? (await mkdtemp(join(tmpdir(), 'ats-alerts-')))
@@ -358,7 +392,9 @@ async function harness(
       await rm(directory, { recursive: true, force: true })
     })
   let now = NOW
-  const network = fakeFetch(...(options.answers ?? [new Response('ok')]))
+  const network = options.route
+    ? routedFetch(options.route)
+    : fakeFetch(...(options.answers ?? [new Response('ok')]))
   const state: Omit<Harness, 'center' | 'restart' | 'advance'> = {
     shown: [],
     removed: [],
@@ -401,6 +437,8 @@ async function harness(
       state.attention++
     },
     fetcher: network.fetcher,
+    ...(options.snapshot ? { snapshot: options.snapshot } : {}),
+    ...(options.sample ? { sample: options.sample } : {}),
     changed: () => {},
     now: () => now,
   }
@@ -695,4 +733,412 @@ test('a damaged alert file is set aside and the app starts clean', async (t) => 
   assert.deepEqual(env.center.snapshot().settings, defaultAlertSettings())
   env.center.push(SIGNAL)
   assert.equal(env.center.snapshot().unacked, 1)
+})
+
+// ---- Chart images ------------------------------------------------------------------------------
+
+const BOT = 'xoxb-fake-for-tests-only-SECRETbot'
+const SLACK_CHANNEL = 'C0123456789'
+const image = (name: string, title: string): ChannelImage => ({
+  name,
+  title,
+  data: new Uint8Array([137, 80, 78, 71, name.length]),
+})
+const IMAGES = [
+  image('086520-daily.png', '에코프로 일봉 150개'),
+  image('086520-monthly.png', '에코프로 월봉 150개'),
+  image('086520-3min.png', '에코프로 3분봉 12.14 (40개)'),
+]
+const LINES = [
+  '거래대금 600억원 · 1년 최고 대비 50%',
+  '3분봉 최고 거래대금 76.4억원(추정) · 09:48~09:51',
+]
+const fileName = (value: ReturnType<FormData['get']>) =>
+  value instanceof File ? value.name : value
+
+test('chart settings and the Slack bot command are validated', () => {
+  assert.equal(defaultAlertSettings().charts, true)
+  const off = mergeAlertSettings(defaultAlertSettings(), parseAlertSettings({ charts: false }))
+  assert.equal(off.charts, false)
+  assert.throws(() => parseAlertSettings({ charts: 'no' }))
+  assert.deepEqual(
+    parseAlertCommand({ type: 'slack-bot', token: ` ${BOT} `, channelId: ' c0123456789 ' }),
+    { type: 'slack-bot', token: BOT, channelId: SLACK_CHANNEL },
+  )
+  assert.deepEqual(parseAlertCommand({ type: 'slack-bot-disconnect', token: BOT }), {
+    type: 'slack-bot-disconnect',
+  })
+  for (const bad of [
+    { type: 'slack-bot', token: BOT },
+    { type: 'slack-bot', token: BOT, channelId: '#alerts' },
+    { type: 'slack-bot', token: '', channelId: SLACK_CHANNEL },
+    { type: 'slack-bot', token: 'x'.repeat(400), channelId: SLACK_CHANNEL },
+  ])
+    assert.throws(() => parseAlertCommand(bad), `${JSON.stringify(bad)}`)
+  assert.equal(normalizeSlackBot(` ${BOT} `), BOT)
+  for (const bad of ['xoxp-1234567890-0987654321-abcdef', SLACK, TOKEN])
+    assert.throws(() => normalizeSlackBot(bad), /Slack 봇 토큰 형식이 아닙니다/)
+})
+
+test('telegram gets the charts as an album captioned with the alert', async () => {
+  const album = fakeFetch(json({ ok: true, result: [] }))
+  await sendChannel(album.fetcher, 'telegram', TOKEN, '42', MESSAGE, {
+    lines: LINES,
+    images: IMAGES,
+  })
+  assert.equal(album.calls.length, 1)
+  assert.equal(album.calls[0].url, `https://api.telegram.org/bot${TOKEN}/sendMediaGroup`)
+  const form = album.calls[0].form
+  assert.ok(form)
+  assert.equal(form.get('chat_id'), '42')
+  const media = JSON.parse(String(form.get('media'))) as Record<string, string>[]
+  assert.deepEqual(
+    media.map((item) => [item.type, item.media]),
+    [
+      ['photo', 'attach://photo0'],
+      ['photo', 'attach://photo1'],
+      ['photo', 'attach://photo2'],
+    ],
+  )
+  assert.equal(
+    media[0].caption,
+    [`<b>${MESSAGE.title}</b>`, MESSAGE.subtitle, MESSAGE.body, '', ...LINES].join('\n'),
+  )
+  assert.equal(media[0].parse_mode, 'HTML')
+  assert.equal(media[1].caption, undefined)
+  assert.deepEqual(
+    ['photo0', 'photo1', 'photo2'].map((key) => fileName(form.get(key))),
+    IMAGES.map((item) => item.name),
+  )
+  assert.equal((form.get('photo0') as File).type, 'image/png')
+
+  // One image is a photo.
+  const single = fakeFetch(json({ ok: true, result: {} }))
+  await sendChannel(single.fetcher, 'telegram', TOKEN, '42', MESSAGE, { images: IMAGES.slice(2) })
+  assert.match(single.calls[0].url, /\/sendPhoto$/)
+  assert.equal(fileName(single.calls[0].form?.get('photo') ?? null), '086520-3min.png')
+  assert.match(String(single.calls[0].form?.get('caption')), /^<b>에코프로 · 거래량 급증<\/b>/)
+
+  // An alert too long for a caption goes first as a message; the album carries its title.
+  const long = fakeFetch(json({ ok: true, result: {} }))
+  await sendChannel(
+    long.fetcher,
+    'telegram',
+    TOKEN,
+    '42',
+    { ...MESSAGE, body: '근거 '.repeat(400) },
+    { lines: LINES, images: IMAGES },
+  )
+  assert.deepEqual(
+    long.calls.map((call) => call.url.split('/').at(-1)),
+    ['sendMessage', 'sendMediaGroup'],
+  )
+  assert.match(String(long.calls[0].body?.text), /거래대금 600억원/)
+  const caption = JSON.parse(String(long.calls[1].form?.get('media')))[0].caption
+  assert.equal(caption, `<b>${MESSAGE.title}</b>`)
+
+  // Images that Telegram refuses still leave the alert, saying the charts are missing.
+  const refused = fakeFetch(
+    json({ ok: false, description: 'Bad Request: wrong file' }, 400),
+    json({ ok: true, result: {} }),
+  )
+  await sendChannel(refused.fetcher, 'telegram', TOKEN, '42', MESSAGE, {
+    lines: LINES,
+    images: IMAGES,
+  })
+  assert.deepEqual(
+    refused.calls.map((call) => call.url.split('/').at(-1)),
+    ['sendMediaGroup', 'sendMessage'],
+  )
+  assert.match(String(refused.calls[1].body?.text), /거래대금 600억원/)
+  assert.match(String(refused.calls[1].body?.text), /차트 이미지를 보내지 못했습니다: Telegram/)
+  assert.doesNotMatch(String(refused.calls[1].body?.text), /SECRET/)
+})
+
+test('discord attaches the charts; a Slack webhook sends the lines only', async () => {
+  const discord = fakeFetch(new Response('{}'))
+  await sendChannel(discord.fetcher, 'discord', DISCORD, undefined, MESSAGE, {
+    lines: LINES,
+    images: IMAGES,
+  })
+  assert.equal(discord.calls.length, 1)
+  assert.equal(discord.calls[0].url, `${DISCORD}?wait=true`)
+  const form = discord.calls[0].form
+  assert.ok(form)
+  const payload = JSON.parse(String(form.get('payload_json')))
+  assert.deepEqual(payload.allowed_mentions, { parse: [] })
+  assert.match(payload.embeds[0].description, /\n\n거래대금 600억원 · 1년 최고 대비 50%\n3분봉/)
+  assert.deepEqual(
+    payload.attachments.map((item: { id: number; filename: string }) => [item.id, item.filename]),
+    IMAGES.map((item, index) => [index, item.name]),
+  )
+  assert.deepEqual(
+    [0, 1, 2].map((index) => fileName(form.get(`files[${index}]`))),
+    IMAGES.map((item) => item.name),
+  )
+
+  const slack = fakeFetch(new Response('ok'))
+  await sendChannel(slack.fetcher, 'slack', SLACK, undefined, MESSAGE, {
+    lines: LINES,
+    images: IMAGES,
+  })
+  assert.equal(slack.calls.length, 1)
+  assert.equal(slack.calls[0].url, SLACK)
+  assert.equal(
+    slack.calls[0].body?.text,
+    [`*${MESSAGE.title}*`, MESSAGE.subtitle, MESSAGE.body, '', ...LINES].join('\n'),
+  )
+})
+
+/** Slack's answers for a bot that may upload to the channel. */
+function slackRoute(options: { scopes?: string; complete?: Record<string, unknown> } = {}) {
+  let file = 0
+  return (url: string): Response => {
+    if (url.endsWith('/auth.test'))
+      return json({ ok: true, user: 'ats', team: '내 워크스페이스' }, 200, {
+        'x-oauth-scopes': options.scopes ?? 'files:write,chat:write',
+      })
+    if (url.endsWith('/files.getUploadURLExternal')) {
+      file++
+      return json({
+        ok: true,
+        upload_url: `https://files.slack.com/upload/v1/ticket${file}`,
+        file_id: `F${file}`,
+      })
+    }
+    if (url.startsWith('https://files.slack.com/')) return new Response('OK - 5')
+    if (url.endsWith('/files.completeUploadExternal'))
+      return json(options.complete ?? { ok: true, files: [] })
+    return new Response('ok')
+  }
+}
+
+test('the Slack bot uploads each chart and shares them in one message', async () => {
+  const { fetcher, calls } = routedFetch(slackRoute())
+  await sendSlackFiles(fetcher, BOT, SLACK_CHANNEL, MESSAGE, { lines: LINES, images: IMAGES })
+  assert.deepEqual(
+    calls.map((call) => call.url.replace('https://', '')),
+    [
+      'slack.com/api/files.getUploadURLExternal',
+      'files.slack.com/upload/v1/ticket1',
+      'slack.com/api/files.getUploadURLExternal',
+      'files.slack.com/upload/v1/ticket2',
+      'slack.com/api/files.getUploadURLExternal',
+      'files.slack.com/upload/v1/ticket3',
+      'slack.com/api/files.completeUploadExternal',
+    ],
+  )
+  const headers = (call: Call) => (call.init?.headers ?? {}) as Record<string, string>
+  assert.equal(headers(calls[0]).authorization, `Bearer ${BOT}`)
+  assert.equal(calls[0].params?.get('filename'), '086520-daily.png')
+  assert.equal(calls[0].params?.get('length'), String(IMAGES[0].data.byteLength))
+  // The upload URL is pre-signed: the token never goes there.
+  assert.equal(headers(calls[1]).authorization, undefined)
+  assert.equal(fileName(calls[1].form?.get('file') ?? null), '086520-daily.png')
+  const done = calls[6].params
+  assert.equal(done?.get('channel_id'), SLACK_CHANNEL)
+  assert.deepEqual(JSON.parse(String(done?.get('files'))), [
+    { id: 'F1', title: '에코프로 일봉 150개' },
+    { id: 'F2', title: '에코프로 월봉 150개' },
+    { id: 'F3', title: '에코프로 3분봉 12.14 (40개)' },
+  ])
+  assert.equal(
+    done?.get('initial_comment'),
+    [`*${MESSAGE.title}*`, MESSAGE.subtitle, MESSAGE.body, '', ...LINES].join('\n'),
+  )
+
+  // An upload address off Slack is never used.
+  const foreign = routedFetch((url) =>
+    url.endsWith('/files.getUploadURLExternal')
+      ? json({ ok: true, upload_url: 'https://evil.example/upload', file_id: 'F1' })
+      : new Response('ok'),
+  )
+  await assert.rejects(
+    sendSlackFiles(foreign.fetcher, BOT, SLACK_CHANNEL, MESSAGE, { images: IMAGES }),
+    /업로드 주소를 확인하지 못했습니다/,
+  )
+  assert.equal(foreign.calls.length, 1)
+
+  // Slack's error codes become instructions.
+  const outside = routedFetch(slackRoute({ complete: { ok: false, error: 'not_in_channel' } }))
+  await assert.rejects(
+    sendSlackFiles(outside.fetcher, BOT, SLACK_CHANNEL, MESSAGE, { images: IMAGES.slice(0, 1) }),
+    /봇이 채널에 없습니다. 알림 채널에서 \/invite/,
+  )
+  assert.equal(await slackBot(routedFetch(slackRoute()).fetcher, BOT), '@ats · 내 워크스페이스')
+  await assert.rejects(
+    slackBot(routedFetch(slackRoute({ scopes: 'chat:write' })).fetcher, BOT),
+    /files:write 권한이 없습니다/,
+  )
+  const revoked = routedFetch(() => json({ ok: false, error: 'token_revoked' }))
+  await assert.rejects(slackBot(revoked.fetcher, BOT), /봇 토큰이 올바르지 않거나 폐기되었습니다/)
+})
+
+test('a stock alert takes its charts once and sends them to every chat channel', async (t) => {
+  const taken: { symbol: string; name?: string }[] = []
+  const env = await harness(t, {
+    route: () => json({ name: 'alerts' }),
+    snapshot: async (symbol, name) => {
+      taken.push({ symbol, name })
+      return { lines: LINES, images: IMAGES }
+    },
+    sample: () => ({ symbol: '005930', name: '삼성전자' }),
+  })
+  await env.center.command({ type: 'connect', channel: 'slack', secret: SLACK })
+  await env.center.command({ type: 'connect', channel: 'discord', secret: DISCORD })
+  const before = env.calls.length
+  const item = env.center.push(SIGNAL)
+  await settle()
+  assert.deepEqual(taken, [{ symbol: '086520', name: '에코프로' }])
+  const sent = env.calls.slice(before)
+  assert.equal(sent.length, 2)
+  // Without a bot, Slack gets the text with the trade-value lines.
+  const slack = sent.find((call) => call.url === SLACK)
+  assert.match(String(slack?.body?.text), /\n\n거래대금 600억원/)
+  const discord = sent.find((call) => call.url.startsWith(DISCORD))
+  assert.equal(fileName(discord?.form?.get('files[2]') ?? null), '086520-3min.png')
+  const deliveries = env.center.snapshot().items.find((entry) => entry.id === item.id)?.deliveries
+  assert.equal(deliveries?.slack?.ok, true)
+  assert.equal(deliveries?.discord?.ok, true)
+
+  // Alerts without a stock, or with charts switched off, go as before.
+  env.center.push({ ...SIGNAL, symbol: undefined, target: undefined })
+  await env.center.command({ type: 'settings', settings: { charts: false } })
+  env.center.push(SIGNAL)
+  await settle()
+  assert.equal(taken.length, 1)
+  assert.equal(env.calls.slice(before + 2).filter((call) => call.form).length, 0, 'no attachments')
+
+  // A channel test shows a followed stock's charts while charts are on.
+  await env.center.command({ type: 'settings', settings: { charts: true } })
+  await env.center.command({ type: 'test', output: 'discord' })
+  assert.deepEqual(taken.at(-1), { symbol: '005930', name: '삼성전자' })
+  const test = env.calls.at(-1)
+  assert.match(
+    JSON.parse(String(test?.form?.get('payload_json'))).embeds[0].description,
+    /예시 종목: 삼성전자/,
+  )
+})
+
+test('charts that take too long or fail never hold the alert back', async (t) => {
+  const slow = await harness(t, {
+    route: () => new Response('ok'),
+    snapshot: () => new Promise(() => {}),
+  })
+  await slow.center.command({ type: 'connect', channel: 'slack', secret: SLACK })
+  const flush = async () => {
+    for (let index = 0; index < 5; index++) await new Promise((resolve) => setImmediate(resolve))
+  }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    slow.center.push(SIGNAL)
+    await flush()
+    assert.equal(slow.calls.length, 1, 'waiting for the charts')
+    t.mock.timers.tick(20_000)
+    await flush()
+  } finally {
+    t.mock.timers.reset()
+  }
+  assert.equal(slow.calls.length, 2)
+  assert.match(String(slow.calls[1].body?.text), /에코프로 · 거래량 급증/)
+
+  const failing = await harness(t, {
+    route: () => new Response('ok'),
+    snapshot: async () => {
+      throw new Error('render failed')
+    },
+  })
+  await failing.center.command({ type: 'connect', channel: 'slack', secret: SLACK })
+  failing.center.push(SIGNAL)
+  await settle()
+  assert.equal(failing.calls.length, 2)
+  assert.doesNotMatch(String(failing.calls[1].body?.text), /거래대금/)
+})
+
+test('with the Slack bot connected, charts go up as files and the webhook is the fallback', async (t) => {
+  let complete: Record<string, unknown> = { ok: true, files: [] }
+  const route = slackRoute()
+  const env = await harness(t, {
+    route: (url) => (url.endsWith('/files.completeUploadExternal') ? json(complete) : route(url)),
+    snapshot: async () => ({ lines: LINES, images: IMAGES }),
+    sample: () => ({ symbol: '005930', name: '삼성전자' }),
+  })
+  await assert.rejects(
+    env.center.command({ type: 'slack-bot', token: BOT, channelId: SLACK_CHANNEL }),
+    /Slack 웹훅을 먼저 연결/,
+  )
+  await env.center.command({ type: 'connect', channel: 'slack', secret: SLACK })
+  await env.center.command({ type: 'slack-bot', token: BOT, channelId: SLACK_CHANNEL })
+  // Connecting checks the token, then posts the sample stock's charts to the channel.
+  let calls = env.calls.slice(1).map((call) => call.url.split('/').at(-1))
+  assert.deepEqual(calls, [
+    'auth.test',
+    'files.getUploadURLExternal',
+    'ticket1',
+    'files.getUploadURLExternal',
+    'ticket2',
+    'files.getUploadURLExternal',
+    'ticket3',
+    'files.completeUploadExternal',
+  ])
+  assert.match(
+    String(env.calls.at(-1)?.params?.get('initial_comment')),
+    /차트 첨부가 연결되었습니다[\s\S]*예시 종목: 삼성전자/,
+  )
+  let bot = env.center.snapshot().channels.slack.bot
+  assert.equal(bot?.channelId, SLACK_CHANNEL)
+  assert.equal(bot?.hint, '…Tbot')
+  assert.equal(bot?.label, '@ats · 내 워크스페이스')
+  assert.ok(bot?.lastOkAt)
+  assert.doesNotMatch(JSON.stringify(env.center.snapshot()), /SECRET/)
+
+  // An alert goes up through the bot only.
+  let start = env.calls.length
+  env.center.push(SIGNAL)
+  await settle()
+  calls = env.calls.slice(start).map((call) => call.url.split('/').at(-1))
+  assert.equal(calls.filter((name) => name === 'files.completeUploadExternal').length, 1)
+  assert.ok(!env.calls.slice(start).some((call) => call.url === SLACK))
+  assert.match(String(env.calls.at(-1)?.params?.get('initial_comment')), /에코프로 · 거래량 급증/)
+
+  // When the bot is turned away, the webhook still delivers the alert and says why.
+  complete = { ok: false, error: 'not_in_channel' }
+  start = env.calls.length
+  const item = env.center.push(SIGNAL)
+  await settle()
+  const fallback = env.calls.slice(start).find((call) => call.url === SLACK)
+  assert.match(String(fallback?.body?.text), /거래대금 600억원/)
+  assert.match(
+    String(fallback?.body?.text),
+    /차트 이미지를 보내지 못했습니다: 봇이 채널에 없습니다/,
+  )
+  const state = env.center.snapshot()
+  assert.equal(state.items.find((entry) => entry.id === item.id)?.deliveries.slack?.ok, true)
+  assert.match(state.channels.slack.bot?.lastError ?? '', /봇이 채널에 없습니다/)
+
+  // The bot survives a restart, encrypted; dropping Slack drops the bot too.
+  const again = await env.restart()
+  bot = again.center.snapshot().channels.slack.bot
+  assert.equal(bot?.channelId, SLACK_CHANNEL)
+  assert.equal(
+    bot?.lastError,
+    '봇이 채널에 없습니다. 알림 채널에서 /invite @봇이름 으로 봇을 초대해 주세요.',
+  )
+  assert.doesNotMatch(await readFile(env.file, 'utf8'), /SECRET|xoxb/)
+  assert.doesNotMatch(await readFile(env.secretsFile, 'utf8'), /SECRET|xoxb/)
+  await again.center.command({ type: 'slack-bot-disconnect' })
+  assert.equal(again.center.snapshot().channels.slack.bot, undefined)
+  assert.equal(again.center.snapshot().channels.slack.configured, true)
+  // Reconnecting proves the channel again: a bot still outside it is turned away.
+  await assert.rejects(
+    again.center.command({ type: 'slack-bot', token: BOT, channelId: SLACK_CHANNEL }),
+    /봇이 채널에 없습니다/,
+  )
+  assert.equal(again.center.snapshot().channels.slack.bot, undefined)
+  complete = { ok: true, files: [] }
+  await again.center.command({ type: 'slack-bot', token: BOT, channelId: SLACK_CHANNEL })
+  assert.equal(again.center.snapshot().channels.slack.bot?.channelId, SLACK_CHANNEL)
+  await again.center.command({ type: 'disconnect', channel: 'slack' })
+  assert.equal(again.center.snapshot().channels.slack.bot, undefined)
+  await assert.rejects(readFile(env.secretsFile), /ENOENT/)
 })

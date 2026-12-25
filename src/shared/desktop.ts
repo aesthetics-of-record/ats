@@ -17,6 +17,7 @@ import type {
 import type { ModelConfig } from './models'
 import type { NewsCommand, NewsMessage, NewsState } from './news'
 import type { ApiOrder, OrderReceipt, TradeCommand, TradingState } from './orders'
+import type { RationaleRecord } from './rationale'
 import type { ReadyCheck, ReadyCommand, ReadyPromptPreview, ReadyRules, ReadyState } from './ready'
 import type { LiveMarketState, LiveSelection } from './realtime'
 import type { StockCacheState, StockQuoteResult, StockQuotesResult } from './stock-cache'
@@ -44,6 +45,7 @@ export const IPC_CHANNELS = {
   liveChanged: 'market:changed',
   watchState: 'watch:state',
   watchCommand: 'watch:command',
+  rationaleHistory: 'watch:rationale-history',
   watchChanged: 'watch:changed',
   watchMarketState: 'watch:market-state',
   watchMarketChanged: 'watch:market-changed',
@@ -129,6 +131,7 @@ export interface DesktopAPI {
   getTradingState: (symbol: string) => Promise<TradingState>
   submitOrder: (order: TradeCommand) => Promise<OrderReceipt>
   submitApiOrder: (order: ApiOrder) => Promise<OrderReceipt>
+  getRationaleHistory: (symbol: string) => Promise<RationaleRecord[]>
   getWatchState: () => Promise<WatchState>
   manageWatch: (command: WatchCommand) => Promise<void>
   onWatchState: (listener: (state: WatchState) => void) => () => void

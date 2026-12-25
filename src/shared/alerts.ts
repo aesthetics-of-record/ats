@@ -106,6 +106,11 @@ export interface AlertSettings {
   sticky: { enabled: boolean; position: StickyPosition }
   /** Repeat the system notification of unconfirmed sticky alerts this often; 0 turns it off. */
   renotifyMinutes: number
+  /**
+   * Stock alerts sent to chat channels carry daily, monthly and 3-minute chart images and
+   * trade-value lines.
+   */
+  charts: boolean
   routes: AlertRoutes
 }
 export function defaultAlertSettings(): AlertSettings {
@@ -120,6 +125,7 @@ export function defaultAlertSettings(): AlertSettings {
     desktop: { enabled: true, sound: true },
     sticky: { enabled: true, position: 'top-right' },
     renotifyMinutes: 0,
+    charts: true,
     routes: {
       signal: row(true, true, true),
       analysis: row(true, true, true),
@@ -143,6 +149,21 @@ export interface ChannelStatus {
   /** Telegram chat that receives the alerts. */
   chatId?: string
   chatTitle?: string
+  lastOkAt?: string
+  lastError?: string
+  lastErrorAt?: string
+  /** Slack only: the bot that uploads chart images (a webhook cannot carry files). */
+  bot?: SlackBotStatus
+}
+
+/** The Slack bot used for chart images, without its token. */
+export interface SlackBotStatus {
+  /** Last characters of the bot token. */
+  hint: string
+  /** Bot and workspace names, learned when connecting. */
+  label?: string
+  /** Channel the images are posted to. */
+  channelId: string
   lastOkAt?: string
   lastError?: string
   lastErrorAt?: string
@@ -173,6 +194,7 @@ export type AlertSettingsPatch = {
   desktop?: Partial<AlertSettings['desktop']>
   sticky?: Partial<AlertSettings['sticky']>
   renotifyMinutes?: number
+  charts?: boolean
   routes?: Partial<Record<RoutedAlertKind, Partial<Record<AlertOutput, boolean>>>>
 }
 
@@ -189,6 +211,9 @@ export type AlertCommand =
   | { type: 'connect'; channel: ChannelId; secret: string; chatId?: string }
   | { type: 'channel'; channel: ChannelId; enabled?: boolean; chatId?: string; chatTitle?: string }
   | { type: 'disconnect'; channel: ChannelId }
+  /** Connect the Slack bot that posts chart images to a channel. */
+  | { type: 'slack-bot'; token: string; channelId: string }
+  | { type: 'slack-bot-disconnect' }
   | { type: 'test'; output: AlertOutput }
   | { type: 'system-settings' }
 
@@ -213,6 +238,16 @@ export function parseChatId(value: unknown) {
   const text = typeof value === 'string' ? value.trim() : ''
   if (!/^(-?\d{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31})$/.test(text))
     throw new Error('텔레그램 채팅 ID를 확인해 주세요. 숫자 ID 또는 @채널이름입니다.')
+  return text
+}
+
+/** Slack channel ids: C… (public), G… (private, older) or D… (direct message). */
+export function parseSlackChannelId(value: unknown) {
+  const text = typeof value === 'string' ? value.trim().toUpperCase() : ''
+  if (!/^[CGD][A-Z0-9]{8,20}$/.test(text))
+    throw new Error(
+      'Slack 채널 ID를 확인해 주세요. 채널 이름을 누르면 맨 아래에 보이는 C로 시작하는 ID입니다.',
+    )
   return text
 }
 
@@ -243,6 +278,7 @@ export function parseAlertSettings(value: unknown): AlertSettingsPatch {
       throw new Error('재알림 간격을 확인해 주세요.')
     output.renotifyMinutes = Number(input.renotifyMinutes)
   }
+  if (input.charts !== undefined) output.charts = bool(input.charts, message)
   if (input.routes !== undefined) {
     const routes = input.routes as Record<string, unknown> | null
     if (!routes || typeof routes !== 'object') throw new Error(message)
@@ -266,6 +302,7 @@ export function mergeAlertSettings(current: AlertSettings, patch: AlertSettingsP
   Object.assign(next.desktop, patch.desktop)
   Object.assign(next.sticky, patch.sticky)
   if (patch.renotifyMinutes !== undefined) next.renotifyMinutes = patch.renotifyMinutes
+  if (patch.charts !== undefined) next.charts = patch.charts
   for (const kind of ALERT_KINDS) Object.assign(next.routes[kind], patch.routes?.[kind])
   return next
 }
@@ -277,8 +314,17 @@ export function parseAlertCommand(value: unknown): AlertCommand {
   switch (command.type) {
     case 'ack-all':
       return { type: 'ack-all', ...(command.sticky === true ? { sticky: true } : {}) }
+    case 'slack-bot':
+      if (typeof command.token !== 'string' || !command.token.trim() || command.token.length > 300)
+        throw new Error('Slack 봇 토큰을 확인해 주세요.')
+      return {
+        type: 'slack-bot',
+        token: command.token.trim(),
+        channelId: parseSlackChannelId(command.channelId),
+      }
     case 'clear':
     case 'system-settings':
+    case 'slack-bot-disconnect':
       return { type: command.type }
     case 'ack':
     case 'open':

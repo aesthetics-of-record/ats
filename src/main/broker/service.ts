@@ -30,8 +30,6 @@ import {
 import {
   type BuyLimit,
   buyLimitAmount,
-  buyWindowViolation,
-  kstClock,
   orderRuleViolation,
   type TradingSettings,
   type WatchScope,
@@ -478,23 +476,32 @@ export class BrokerService {
   private ruleViolation(side: 'buy' | 'sell', symbol: string) {
     const settings = this.rules?.settings()
     if (!settings?.symbols || !settings.buyWindow) return undefined
+    const watch = this.rules?.watch?.()
+    if (side === 'buy' && this.rules?.watch && !watch)
+      return {
+        code: 'READY_BUY_PENDING',
+        message: '준비된 종목과 당일 매수 조건을 불러오는 중입니다.',
+      }
     return orderRuleViolation(
       { symbols: settings.symbols, buyWindow: settings.buyWindow },
       side,
-      symbol.replace(/_(AL|NX)$/, ''),
-      this.rules?.watch?.(),
+      normalizedSymbol(symbol),
+      watch,
       this.now(),
     )
   }
   /** Rejects a new stock order the symbol or buy-time rules forbid (cancels never pass here). */
+  private modifiesBuy(side: string) {
+    if (side.includes('매수')) return true
+    if (this.rules && !side.includes('매도'))
+      throw new BrokerError(
+        'ORDER_CHANGED',
+        '원주문의 매수·매도 구분을 확인할 수 없어 정정할 수 없습니다.',
+      )
+    return false
+  }
   private enforceOrderRules(side: 'buy' | 'sell', symbol: string) {
     const violation = this.ruleViolation(side, symbol)
-    if (violation) throw new BrokerError(violation.code, violation.message)
-  }
-  /** Re-pricing a buy is a buy decision, so buy modifications also keep to the buy window. */
-  private enforceBuyWindow() {
-    const window = this.rules?.settings().buyWindow
-    const violation = window && buyWindowViolation(window, kstClock(this.now()))
     if (violation) throw new BrokerError(violation.code, violation.message)
   }
   /**
@@ -639,9 +646,9 @@ export class BrokerService {
             '미체결 주문 또는 잔량이 변경되었습니다. 새로고침 후 다시 확인해 주세요.',
           )
         // Raising a buy order's price can push it past the per-order cap.
-        if (order.kind === 'modify' && original.side.includes('매수')) {
-          this.enforceBuyWindow()
+        if (order.kind === 'modify' && this.modifiesBuy(original.side)) {
           await this.enforceBuyLimit(client, order.symbol, order.quantity, order.price)
+          this.enforceOrderRules('buy', order.symbol)
         }
         apiId = order.kind === 'modify' ? 'kt10002' : 'kt10003'
         body = {
@@ -653,6 +660,8 @@ export class BrokerService {
             : { cncl_qty: order.quantity }),
         }
       } else {
+        // Settings or the day may have changed during the asset lookup and journal write.
+        if (order.side === 'buy') this.enforceOrderRules('buy', order.symbol)
         apiId = order.side === 'buy' ? 'kt10000' : 'kt10001'
         body = {
           dmst_stex_tp: order.venue,
@@ -678,7 +687,7 @@ export class BrokerService {
     if (definition.action === 'buy' && definition.asset === 'stock')
       await this.enforceBuyLimit(
         this.client(),
-        String(order.body.stk_cd ?? '').replace(/_(AL|NX)$/, ''),
+        normalizedSymbol(order.body.stk_cd),
         String(order.body.ord_qty ?? ''),
         String(order.body.ord_uv ?? ''),
       )
@@ -723,7 +732,7 @@ export class BrokerService {
           if (original && /^\+?\d+$/.test(String(original.ord_remnq)))
             remaining = String(original.ord_remnq)
         } else {
-          const original = (await this.openOrdersFor(symbol)).find(
+          const original = (await this.openOrdersFor(normalizedSymbol(symbol))).find(
             (item) =>
               /^\d+$/.test(item.number) &&
               BigInt(item.number) === BigInt(originalNumber) &&
@@ -732,21 +741,24 @@ export class BrokerService {
           remaining = original?.remaining
           if (
             definition.action === 'modify' &&
-            original?.side.includes('매수') &&
-            remaining !== undefined
+            original &&
+            remaining !== undefined &&
+            this.modifiesBuy(original.side)
           ) {
-            this.enforceBuyWindow()
             await this.enforceBuyLimit(
               client,
-              symbol.replace(/_(AL|NX)$/, ''),
-              field('mdfy_qty'),
+              normalizedSymbol(symbol),
+              quantity === 0n ? remaining : field('mdfy_qty'),
               field('mdfy_uv'),
             )
+            this.enforceOrderRules('buy', symbol)
           }
         }
         if (remaining === undefined || BigInt(remaining) <= 0n || quantity > BigInt(remaining))
           throw new BrokerError('ORDER_CHANGED', '원주문·거래소·미체결 잔량을 다시 확인해 주세요.')
       }
+      if (definition.action === 'buy' && definition.asset === 'stock')
+        this.enforceOrderRules('buy', field('stk_cd'))
       return { ...(await client.order(order.apiId, order.body)), apiId: order.apiId }
     })
   }

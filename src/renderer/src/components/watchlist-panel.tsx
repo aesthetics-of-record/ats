@@ -1,11 +1,23 @@
 import { AlertDialog } from '@base-ui/react/alert-dialog'
-import { Ellipsis, Pause, Play, Plus, RefreshCw, Search, StickyNote, X } from 'lucide-react'
+import {
+  BookOpen,
+  Ellipsis,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  StickyNote,
+  X,
+} from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import type { MinutePeak, WatchDailyStats } from '../../../shared/market-context'
-import type { ReadyCheck, ReadyRules } from '../../../shared/ready'
+import type { MinutePeak } from '../../../shared/market-context'
+import { type ReadyCheck, type ReadyRules, readyRejection } from '../../../shared/ready'
+import { dailyVolumeComparison } from '../../../shared/ready-buy'
 import type { StockQuote } from '../../../shared/stock-cache'
 import {
   koreaDay,
+  stocksInTier,
   WATCH_TIER_LABELS,
   type WatchCandidate,
   type WatchStock,
@@ -15,6 +27,7 @@ import { brokerNumber, receivedTime, record, trendClass } from '../lib/market-fo
 import { useWatchMarket } from '../lib/use-market-context'
 import { useQuotes } from '../lib/use-quotes'
 import { useReady } from '../lib/use-ready'
+import { useStockOrder } from '../lib/use-stock-order'
 import { useWatchlist } from '../lib/use-watchlist'
 import {
   arrangeRows,
@@ -32,13 +45,19 @@ import {
   type WatchSort,
 } from '../lib/watch-sort'
 import { GlobalMarketPanel } from './global-market-panel'
+import { RationaleDialog } from './rationale-dialog'
+import { RationaleRule } from './rationale-rule'
+import { BuyLimitsDialog } from './ready-buy'
 import { checkLines, EligibilityMark, TierToggle } from './ready-marks'
+import { SignalDialog } from './ready-signal-dialog'
 import { ReadyTab } from './ready-tab'
 import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { NativeSelect, NativeSelectOption } from './ui/native-select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from './ui/tabs'
+import { highLabel, priceVsHigh, recordPercent, volumeLabel, WatchTurnover } from './watch-metrics'
 import { MarketNoteDialog, WatchStockDialog } from './watch-stock-dialog'
+import { selectStockRow, stockTable, WatchStockName } from './watch-stock-name'
 
 type StockRef = Pick<WatchStock, 'symbol' | 'name'>
 type PanelTab = 'ready' | 'watch' | 'candidates' | 'global'
@@ -69,7 +88,7 @@ function QuoteCell({ quote }: { quote?: StockQuote }) {
   return (
     <span className="block text-right tabular-nums">
       <span>{quote?.price == null ? '—' : brokerNumber(quote.price)}</span>
-      <span className={`mt-1 block text-[10px] ${trendClass(quote?.ratio)}`}>
+      <span className={`ml-1.5 text-[10px] ${trendClass(quote?.ratio)}`}>
         {quote?.ratio == null ? '' : `${quote.ratio > 0 ? '+' : ''}${quote.ratio.toFixed(2)}%`}
       </span>
     </span>
@@ -152,10 +171,10 @@ function StockSearch({
   const listName = WATCH_TIER_LABELS[tier]
   return (
     <div ref={root} className="relative">
-      <Search className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" />
+      <Search className="pointer-events-none absolute top-2 left-2 size-3 text-muted-foreground" />
       <Input
         aria-label={`${listName} 추가 검색`}
-        placeholder={`종목명 또는 코드로 ${listName}에 추가`}
+        placeholder="종목명·코드 추가"
         value={query}
         onChange={(event) => setQuery(event.target.value)}
         onKeyDown={(event) => {
@@ -165,7 +184,7 @@ function StockSearch({
             void add(matches[0])
           }
         }}
-        className="h-9 pl-8 text-xs md:text-xs"
+        className="h-7 rounded-md pl-6 text-[11px] md:text-[11px]"
       />
       {term && (
         <div className="absolute top-full right-0 left-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-lg border bg-popover p-1 shadow-lg">
@@ -241,9 +260,11 @@ function ArrangeControls({
   onChange: (next: Partial<{ sort: WatchSort; filter: WatchFilter }>) => void
 }) {
   return (
-    <div className="flex shrink-0 items-center gap-1.5">
+    <div className="flex shrink-0 items-center gap-1 [&_select]:pr-5 [&_select]:pl-1.5 [&_select]:text-[11px] [&_svg]:right-1 [&_svg]:size-3">
       <NativeSelect
         size="sm"
+        className="w-[78px] @2xl:w-[136px]"
+        title={sorts.find((s) => s.value === value.sort)?.label}
         aria-label={`${label} 정렬`}
         value={value.sort}
         onChange={(event) => onChange({ sort: event.target.value as WatchSort })}
@@ -256,6 +277,8 @@ function ArrangeControls({
       </NativeSelect>
       <NativeSelect
         size="sm"
+        className="w-[60px] @2xl:w-[118px]"
+        title={filters.find((s) => s.value === value.filter)?.label}
         aria-label={`${label} 필터`}
         value={value.filter}
         onChange={(event) => onChange({ filter: event.target.value as WatchFilter })}
@@ -277,16 +300,11 @@ function PeakCell({ peak }: { peak?: MinutePeak }) {
       title={peak ? '1분봉 거래량 × 평균가로 추정한 3분 거래대금' : undefined}
     >
       <span>{peak ? shortWon(peak.value) : '—'}</span>
-      <span className="mt-1 block text-[10px] text-muted-foreground">
+      <span className="ml-1 hidden text-[10px] text-muted-foreground @4xl:inline">
         {peak ? peakRange(peak.time, peak.size) : ''}
       </span>
     </span>
   )
-}
-
-function fromHigh(stats: WatchDailyStats | undefined, price: number | null | undefined) {
-  const high = stats?.state === 'ready' ? stats.allTimeHigh?.price : undefined
-  return high && price ? (price / high - 1) * 100 : null
 }
 
 export function WatchlistPanel({
@@ -307,8 +325,8 @@ export function WatchlistPanel({
   const ready = useReady()
   const stocks = state?.stocks ?? []
   const candidates = state?.candidates ?? []
-  const readyStocks = stocks.filter((stock) => stock.tier === 'ready')
-  const watchStocks = stocks.filter((stock) => stock.tier === 'watch')
+  const readyStocks = stocksInTier(stocks, 'ready')
+  const watchStocks = stocksInTier(stocks, 'watch')
   const tiers = new Map(stocks.map((item) => [item.symbol, item.tier]))
   const quotes = useQuotes([...stocks, ...candidates].map((item) => item.symbol))
   const market = useWatchMarket()
@@ -350,6 +368,14 @@ export function WatchlistPanel({
   const [moving, setMoving] = useState<string>()
   /** A stock that fails the rules while they only warn: registered after a confirmation. */
   const [forcing, setForcing] = useState<{ stock: StockRef; check: ReadyCheck }>()
+  const [rationaleSymbol, setRationaleSymbol] = useState<string>()
+  const [signalSymbol, setSignalSymbol] = useState<string>()
+  const [limitsDialog, setLimitsDialog] = useState<{
+    stock: StockRef
+    registering: boolean
+    force?: boolean
+  }>()
+  const editLimits = (stock: StockRef) => setLimitsDialog({ stock, registering: false })
   const [resetting, setResetting] = useState(false)
   const cancelRef = useRef<HTMLButtonElement>(null)
 
@@ -366,17 +392,22 @@ export function WatchlistPanel({
     setMoving(stock.symbol)
     setError(undefined)
     try {
-      if (tier === 'ready' && !force && rules?.enabled && rules.mode === 'warn') {
-        const check = await window.desktop.checkReady(stock.symbol).catch(() => undefined)
-        if (check && !check.passed) {
-          setForcing({ stock, check })
-          return false
+      if (tier === 'ready') {
+        if (!force && rules?.enabled) {
+          const check = await window.desktop.checkReady(stock.symbol).catch(() => undefined)
+          if (check && !check.passed) {
+            if (rules.mode === 'warn') setForcing({ stock, check })
+            else setError(readyRejection(rules, check))
+            return false
+          }
         }
+        setLimitsDialog({ stock, registering: true, force })
+        return true
       }
       const failure = await run(
         tiers.has(stock.symbol)
-          ? { type: 'move', symbol: stock.symbol, tier, force }
-          : { type: 'add', symbol: stock.symbol, name: stock.name, tier, force },
+          ? { type: 'move', symbol: stock.symbol, tier }
+          : { type: 'add', symbol: stock.symbol, name: stock.name, tier },
       )
       if (failure) setError(failure)
       return !failure
@@ -393,14 +424,18 @@ export function WatchlistPanel({
       ratio: quote?.ratio ?? null,
       tradeValue: quote?.tradeValue ?? null,
       peak: market?.peaks?.[symbol]?.value ?? null,
-      fromHigh: fromHigh(market?.stats[symbol], quote?.price),
+      fromHigh: priceVsHigh(market?.stats[symbol], quote?.price),
       picked: tiers.has(symbol),
     }
   }
   const watchRows = arrangeRows(
-    watchStocks.map((stock) => ({ ...row(stock.symbol, stock.name), addedAt: stock.addedAt })),
+    watchStocks.map((stock) => row(stock.symbol, stock.name)),
     watchOrder.sort,
     watchOrder.filter,
+  )
+  const watchDrag = useStockOrder(
+    watchRows.map(({ symbol }) => ({ symbol, tier: 'watch' })),
+    watchOrder.sort === 'default' ? command : undefined,
   )
   const candidateRows = arrangeRows(
     candidates.map((item) => ({
@@ -417,6 +452,8 @@ export function WatchlistPanel({
   const bySymbol = new Map(stocks.map((stock) => [stock.symbol, stock]))
   const candidateBySymbol = new Map(candidates.map((item) => [item.symbol, item]))
   const opened = detail ? bySymbol.get(detail) : undefined
+  const rationaleStock = rationaleSymbol ? bySymbol.get(rationaleSymbol) : undefined
+  const signalStock = signalSymbol ? bySymbol.get(signalSymbol) : undefined
   const note = state?.marketNote.text.trim() ?? ''
   const today = koreaDay()
   const shown = error || ready.error || state?.error
@@ -437,33 +474,11 @@ export function WatchlistPanel({
   )
   return (
     <main className="flex min-h-0 flex-1 flex-col" aria-label="관심종목">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b px-6 py-5">
-        <div>
-          <h1 className="text-lg font-semibold">관심종목</h1>
-          <p className="mt-1.5 text-xs break-keep text-muted-foreground">
-            후보군에서 관찰종목으로, 관찰종목에서 준비된 종목으로 추려 갑니다. 매매는 준비된
-            종목에서만 합니다.
-          </p>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <Button size="sm" variant="outline" onClick={() => setNoteOpen(true)}>
-            시장 메모
-            {state && !note && (
-              <span className="ml-1 text-[10px] text-muted-foreground">미작성</span>
-            )}
-          </Button>
-          <Button size="sm" variant="outline" onClick={onPrinciples}>
-            매매원칙
-            {state && !state.principles.text.trim() && (
-              <span className="ml-1 text-[10px] text-muted-foreground">미작성</span>
-            )}
-          </Button>
-        </div>
-      </header>
+      <h1 className="sr-only">관심종목</h1>
       {shown && (
         <div
           role="alert"
-          className="mx-6 mt-4 flex items-start gap-2 rounded-lg bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground"
+          className="mx-3 mt-1 flex items-start gap-2 rounded-lg bg-muted px-3 py-2 text-xs leading-5 text-muted-foreground"
         >
           <p className="min-w-0 flex-1">{shown}</p>
           {(error || ready.error) && (
@@ -489,30 +504,69 @@ export function WatchlistPanel({
           onValueChange={(value) => showTab(value as PanelTab)}
           className="min-h-0 flex-1 gap-0"
         >
-          <div className="border-b px-6 pt-3">
-            <TabsList variant="line">
-              <TabsTrigger value="ready" className="px-2 text-[13px]">
-                준비된 종목{' '}
-                <span className="text-xs text-muted-foreground">{readyStocks.length}</span>
-              </TabsTrigger>
-              <TabsTrigger value="watch" className="px-2 text-[13px]">
-                관찰종목 <span className="text-xs text-muted-foreground">{watchStocks.length}</span>
-              </TabsTrigger>
-              <TabsTrigger value="candidates" className="px-2 text-[13px]">
-                후보군 <span className="text-xs text-muted-foreground">{candidates.length}</span>
-              </TabsTrigger>
-              <TabsTrigger value="global" className="px-2 text-[13px]">
-                세계 시장
-              </TabsTrigger>
-            </TabsList>
-          </div>
-          <TabsContent value="ready" className="@container min-h-0 overflow-y-auto px-6 py-4">
+          <header className="@container flex shrink-0 items-center justify-between gap-1 border-b px-2">
+            <div className="min-w-0 overflow-x-auto overflow-y-hidden [scrollbar-width:none]">
+              <TabsList variant="line" className="h-9 gap-0 @[350px]:gap-1">
+                <TabsTrigger value="ready" className="gap-1 px-0.5 text-[11px] @[350px]:px-1.5">
+                  준비<span className="hidden @[350px]:contents">된 종목</span>{' '}
+                  <span className="hidden text-[10px] text-muted-foreground @[290px]:inline">
+                    {readyStocks.length}
+                  </span>
+                </TabsTrigger>
+                <TabsTrigger value="watch" className="gap-1 px-0.5 text-[11px] @[350px]:px-1.5">
+                  관찰<span className="hidden @[350px]:contents">종목</span>{' '}
+                  <span className="hidden text-[10px] text-muted-foreground @[290px]:inline">
+                    {watchStocks.length}
+                  </span>
+                </TabsTrigger>
+                <TabsTrigger
+                  value="candidates"
+                  className="gap-1 px-0.5 text-[11px] @[350px]:px-1.5"
+                >
+                  후보군{' '}
+                  <span className="hidden text-[10px] text-muted-foreground @[290px]:inline">
+                    {candidates.length}
+                  </span>
+                </TabsTrigger>
+                <TabsTrigger value="global" className="gap-1 px-0.5 text-[11px] @[350px]:px-1.5">
+                  세계<span className="hidden @[350px]:contents"> 시장</span>
+                </TabsTrigger>
+              </TabsList>
+            </div>
+            <div className="flex shrink-0 items-center text-muted-foreground">
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-label="시장 메모"
+                title="시장 메모"
+                className="gap-1 px-1.5 text-[11px]"
+                onClick={() => setNoteOpen(true)}
+              >
+                <StickyNote className="size-3" />
+                <span className="hidden @[430px]:inline">시장 메모</span>
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                aria-label="매매원칙"
+                title="매매원칙"
+                className="gap-1 px-1.5 text-[11px]"
+                onClick={onPrinciples}
+              >
+                <BookOpen className="size-3" />
+                <span className="hidden @[430px]:inline">매매원칙</span>
+              </Button>
+            </div>
+          </header>
+          {/* Outside the scrolling list so it stays in view while trading. */}
+          {tab === 'ready' && <RationaleRule className="border-b-2" />}
+          <TabsContent value="ready" className="@container min-h-0 overflow-y-auto px-3 py-2">
             <ReadyTab
               stocks={readyStocks}
               ready={ready.state}
               quotes={quotes}
               market={market}
-              moving={moving}
+              onReorder={command}
               arrangement={readyOrder}
               onArrange={setReadyOrder}
               controls={(sorts, filters, value, onChange) =>
@@ -525,42 +579,39 @@ export function WatchlistPanel({
                   onAdd={(stock) => place(stock, 'ready')}
                 />
               }
-              onPlace={(stock, tier) => void place(stock, tier)}
               onSelect={onSelect}
               onDetail={setDetail}
+              onBuyLimits={editLimits}
+              onRationale={setRationaleSymbol}
+              onSignals={setSignalSymbol}
               onSettings={onReadySettings}
               onCommand={ready.command}
             />
             {readyStocks.length > 0 && (
-              <p className="mt-6 flex items-center gap-2 text-[10px] leading-5 break-keep text-muted-foreground">
-                <span className="min-w-0 flex-1">
-                  특이점은 앱 실행 중 네이버 1분봉(KRX+NXT 합성)으로 확인하며 실제 체결보다 조금
-                  늦을 수 있습니다. 알림 경로는 설정 › 알림에서 정합니다.
-                </span>
+              <div className="mt-2 text-right">
                 <button
                   type="button"
-                  className="shrink-0 underline-offset-2 hover:text-foreground hover:underline"
+                  className="text-[10px] text-muted-foreground hover:text-foreground hover:underline"
                   onClick={() => setResetting(true)}
                 >
                   모두 관찰종목으로 내리기
                 </button>
-              </p>
+              </div>
             )}
           </TabsContent>
-          <TabsContent value="watch" className="@container min-h-0 overflow-y-auto px-6 py-4">
+          <TabsContent value="watch" className="@container min-h-0 overflow-y-auto px-3 py-2">
             {note && (
               <button
                 type="button"
                 onClick={() => setNoteOpen(true)}
-                className="mb-3 flex w-full items-center gap-2 rounded-lg bg-muted/45 px-3 py-2 text-left text-xs hover:bg-muted"
+                className="mb-1.5 block w-full truncate text-left text-[11px] text-muted-foreground hover:text-foreground"
                 title="시장 메모 열기"
               >
-                <span className="shrink-0 text-[11px] text-muted-foreground">시장 메모</span>
-                <span className="min-w-0 flex-1 truncate">{note.split('\n')[0]}</span>
+                {note.split('\n')[0]}
               </button>
             )}
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="min-w-56 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="min-w-28 flex-1">
                 <StockSearch
                   tier="watch"
                   existing={tiers}
@@ -571,24 +622,26 @@ export function WatchlistPanel({
             </div>
             <table
               aria-label="관찰종목 목록"
-              className="mt-3 w-full border-collapse text-left text-xs tabular-nums"
+              className={`${stockTable} [&_tbody_tr]:cursor-pointer @max-[255px]:text-[10px] @max-[255px]:[&_tr>*+*]:pl-0.5`}
             >
-              <thead className="text-[10px] whitespace-nowrap text-muted-foreground">
-                <tr className="border-b">
-                  <th className="py-2.5 font-normal">종목</th>
-                  <th className="px-2 text-right font-normal">현재가</th>
-                  <th className="hidden px-2 text-right font-normal @lg:table-cell">거래대금</th>
-                  <th className="hidden px-2 text-right font-normal @2xl:table-cell">
-                    <abbr
-                      title="오늘 3분 구간 중 가장 큰 거래대금(1분봉으로 추정)"
-                      className="no-underline"
-                    >
-                      3분 최고
-                    </abbr>
+              <thead className="sticky top-0 z-10 bg-background">
+                <tr>
+                  <th>종목</th>
+                  <th className="hidden text-right @[255px]:table-cell">현재가</th>
+                  <th className="hidden text-right @[465px]:table-cell">등락</th>
+                  <th className="text-right" title={volumeLabel}>
+                    거래대금{' '}
+                    <span className="text-[9px]">
+                      (<span className="hidden @[386px]:inline">3년 </span>거래량%)
+                    </span>
                   </th>
-                  <th className="hidden px-2 text-right font-normal @xl:table-cell">고점 대비</th>
-                  <th className="pl-2 text-right font-normal">
-                    <span className="sr-only">등록 조건 · 분류 · 자세히</span>
+                  <th className="text-right" title={highLabel}>
+                    최고가<span className="hidden @[255px]:inline"> 대비</span>
+                  </th>
+                  <th className="hidden text-right @[550px]:table-cell">3분 최고</th>
+                  <th className="hidden text-right @[308px]:table-cell">등록</th>
+                  <th className="w-7">
+                    <span className="sr-only">자세히</span>
                   </th>
                 </tr>
               </thead>
@@ -596,80 +649,93 @@ export function WatchlistPanel({
                 {watchRows.map((item) => {
                   const stock = bySymbol.get(item.symbol)
                   if (!stock) return null
+                  const drag = watchDrag(stock)
                   return (
-                    <tr key={item.symbol} className="border-b border-border/50 whitespace-nowrap">
-                      <td className="py-2.5">
-                        <button
-                          type="button"
-                          className="text-left hover:underline"
-                          onClick={() => onSelect(stock)}
-                        >
-                          <span className="font-medium">{stock.name}</span>
-                          <span className="mt-1 flex items-center gap-1 text-[10px] text-muted-foreground">
-                            {stock.symbol}
-                            {stock.comment.trim() && (
-                              <StickyNote aria-label="코멘트 있음" className="size-3" />
-                            )}
-                          </span>
-                        </button>
+                    <tr
+                      key={item.symbol}
+                      data-symbol={item.symbol}
+                      {...drag}
+                      onClick={(event) => selectStockRow(event, () => onSelect(stock))}
+                    >
+                      <td className="w-full max-w-0 @[435px]:w-[26%]">
+                        <WatchStockName
+                          stock={stock}
+                          draggable={!!drag.draggable}
+                          onSelect={() => onSelect(stock)}
+                        />
                       </td>
-                      <td className="px-2">
-                        <QuoteCell quote={quotes[item.symbol]} />
-                      </td>
-                      <td className="hidden px-2 text-right @lg:table-cell">
-                        {shortWon(item.tradeValue)}
-                      </td>
-                      <td className="hidden px-2 @2xl:table-cell">
-                        <PeakCell peak={market?.peaks?.[item.symbol]} />
+                      <td className="hidden text-right @[255px]:table-cell">
+                        {brokerNumber(quotes[item.symbol]?.price)}
                       </td>
                       <td
-                        className={`hidden px-2 text-right @xl:table-cell ${trendClass(item.fromHigh)}`}
+                        className={`hidden text-right @[465px]:table-cell ${trendClass(item.ratio)}`}
                       >
-                        {item.fromHigh === null ? '—' : `${item.fromHigh.toFixed(1)}%`}
+                        {item.ratio == null
+                          ? '—'
+                          : `${item.ratio > 0 ? '+' : ''}${item.ratio.toFixed(2)}%`}
                       </td>
-                      <td className="pl-2 text-right">
-                        <span className="inline-flex items-center gap-1.5">
-                          <EligibilityMark check={checks[item.symbol]} rules={rules} />
-                          <TierToggle
-                            name={stock.name}
-                            tier="watch"
-                            busy={moving === stock.symbol}
-                            onChange={(tier) => void place(stock, tier)}
+                      <td className="text-right">
+                        <WatchTurnover
+                          value={item.tradeValue}
+                          volumePercent={
+                            dailyVolumeComparison(
+                              item.symbol,
+                              quotes[item.symbol],
+                              market?.stats[item.symbol],
+                              Date.now(),
+                            ).yearPercent
+                          }
+                        />
+                      </td>
+                      <td className="text-right text-muted-foreground" title={highLabel}>
+                        {recordPercent(item.fromHigh)}
+                      </td>
+                      <td className="hidden text-right @[550px]:table-cell">
+                        <PeakCell peak={market?.peaks?.[item.symbol]} />
+                      </td>
+                      <td className="hidden text-right @[308px]:table-cell">
+                        <div className="flex items-center justify-end gap-1">
+                          <EligibilityMark
+                            check={checks[item.symbol]}
+                            rules={rules}
+                            className="hidden @[360px]:inline-flex"
                           />
-                          <Button
-                            size="icon-sm"
-                            variant="ghost"
-                            aria-label={`${stock.name} 자세히`}
-                            title="자세히 · 코멘트"
-                            onClick={() => setDetail(stock.symbol)}
+                          <button
+                            type="button"
+                            className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-muted disabled:opacity-50"
+                            aria-label={`${stock.name} 준비된 종목으로 올리기`}
+                            title="준비된 종목으로 올리기"
+                            disabled={moving === stock.symbol}
+                            onClick={() => void place(stock, 'ready')}
                           >
-                            <Ellipsis className="size-4" />
-                          </Button>
-                        </span>
+                            준비
+                          </button>
+                        </div>
+                      </td>
+                      <td>
+                        <Button
+                          size="icon-xs"
+                          variant="ghost"
+                          aria-label={`${stock.name} 자세히`}
+                          title="자세히 · 코멘트"
+                          onClick={() => setDetail(stock.symbol)}
+                        >
+                          <Ellipsis className="size-3.5" />
+                        </Button>
                       </td>
                     </tr>
                   )
                 })}
               </tbody>
             </table>
-            {!watchStocks.length ? (
-              <p className="py-10 text-center text-xs leading-6 text-muted-foreground">
-                지켜볼 종목을 검색해 추가하거나, 후보군에서{' '}
-                <span className="rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-foreground">
-                  관찰
-                </span>
-                을 눌러 옮겨 오세요.
+            {!watchRows.length && (
+              <p className="py-6 text-center text-[11px] text-muted-foreground">
+                {watchStocks.length ? '필터에 맞는 종목이 없습니다.' : '관찰종목이 없습니다.'}
               </p>
-            ) : (
-              !watchRows.length && (
-                <p className="py-10 text-center text-xs text-muted-foreground">
-                  필터에 맞는 종목이 없습니다.
-                </p>
-              )
             )}
           </TabsContent>
           <TabsContent value="candidates" className="flex min-h-0 flex-col">
-            <div className="flex flex-wrap items-center justify-between gap-2 px-6 pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-1 px-3 pt-2">
               <p className="text-xs text-muted-foreground">
                 {dayLabel(state.candidateDay)} 실시간 종목조회순위 1~5위에 한 번이라도 든 종목 ·
                 30초마다 확인
@@ -703,14 +769,11 @@ export function WatchlistPanel({
                 </Button>
               </div>
             </div>
-            <div className="@container min-h-0 flex-1 overflow-auto px-6 py-2">
-              <table
-                aria-label="후보군 목록"
-                className="w-full border-collapse text-left text-xs tabular-nums"
-              >
+            <div className="@container min-h-0 flex-1 overflow-auto px-3 py-1">
+              <table aria-label="후보군 목록" className={stockTable}>
                 <thead className="text-[10px] whitespace-nowrap text-muted-foreground">
                   <tr className="border-b">
-                    <th className="py-3 font-normal">종목</th>
+                    <th className="font-normal">종목</th>
                     <th className="px-2 font-normal">순위</th>
                     <th className="hidden px-2 text-right font-normal @2xl:table-cell">포착</th>
                     <th className="px-2 text-right font-normal">현재가</th>
@@ -806,8 +869,68 @@ export function WatchlistPanel({
           onSelect={() => onSelect(opened)}
           onRemove={() => void command({ type: 'remove', symbol: opened.symbol })}
           onMove={(tier) => void place(opened, tier)}
+          onBuyLimits={() => editLimits(opened)}
+          onRationale={() => setRationaleSymbol(opened.symbol)}
+          onSignals={() => setSignalSymbol(opened.symbol)}
           onAnalyze={() => void ready.command({ type: 'analyze', symbol: opened.symbol })}
           onCancelAnalysis={() => void ready.command({ type: 'cancel', symbol: opened.symbol })}
+        />
+      )}
+      {rationaleStock?.tier === 'ready' && (
+        <RationaleDialog
+          key={rationaleStock.symbol + today}
+          day={today}
+          stock={rationaleStock}
+          run={run}
+          onClose={() => setRationaleSymbol(undefined)}
+        />
+      )}
+      {signalStock?.tier === 'ready' && (
+        <SignalDialog
+          stock={signalStock}
+          initial={signalStock.signalConditions}
+          onClose={() => setSignalSymbol(undefined)}
+          onSave={(conditions) =>
+            run({ type: 'signal-conditions', symbol: signalStock.symbol, conditions })
+          }
+        />
+      )}
+      {limitsDialog && (
+        <BuyLimitsDialog
+          stock={
+            limitsDialog.registering
+              ? limitsDialog.stock
+              : (bySymbol.get(limitsDialog.stock.symbol) ?? limitsDialog.stock)
+          }
+          registering={limitsDialog.registering}
+          quote={quotes[limitsDialog.stock.symbol]}
+          market={market}
+          onClose={() => setLimitsDialog(undefined)}
+          onSave={(buyLimits, signalConditions) => {
+            const { stock, registering, force } = limitsDialog
+            if (!registering)
+              return run({ type: 'buy-limits', limits: { [stock.symbol]: buyLimits } })
+            return run(
+              tiers.has(stock.symbol)
+                ? {
+                    type: 'move',
+                    symbol: stock.symbol,
+                    tier: 'ready',
+                    force,
+                    buyLimits,
+                    signalConditions,
+                  }
+                : {
+                    type: 'add',
+                    symbol: stock.symbol,
+                    name: stock.name,
+                    tier: 'ready',
+                    force,
+                    buyLimits,
+                    signalConditions,
+                  },
+            )
+          }}
         />
       )}
       {state && (
@@ -842,7 +965,7 @@ export function WatchlistPanel({
                 ? forcing.check.state === 'pending'
                   ? '일봉을 준비하는 중이라 조건을 아직 확인하지 못했습니다. 그래도 준비된 종목에 등록할까요?'
                   : '아래 조건을 충족하지 못했습니다. 그래도 준비된 종목에 등록할까요?'
-                : `준비된 종목 ${readyStocks.length}개를 관찰종목으로 내립니다. 코멘트는 그대로 남고, 특이점 감시와 AI 분석 대상에서 빠집니다.`}
+                : `준비된 종목 ${readyStocks.length}개를 관찰종목으로 내립니다. 코멘트는 남고 당일 매수 조건은 삭제됩니다. 특이점 감시와 AI 분석도 중지됩니다.`}
             </AlertDialog.Description>
             {forcing && (
               <ul className="mt-3 space-y-1 rounded-lg bg-muted/60 px-3 py-2 text-xs leading-5">
@@ -904,11 +1027,22 @@ function CandidateRow({
   onPlace: (tier: WatchTier) => void
 }) {
   return (
-    <tr className="border-b border-border/50 whitespace-nowrap">
-      <td className="py-3">
-        <button type="button" className="text-left hover:underline" onClick={onSelect}>
+    <tr
+      data-symbol={item.symbol}
+      className="cursor-pointer border-b border-border/50 whitespace-nowrap"
+      onClick={(event) => selectStockRow(event, onSelect)}
+    >
+      <td className="w-full max-w-0 @[435px]:w-[26%]">
+        <button
+          type="button"
+          className="block w-full truncate text-left hover:underline"
+          title={item.name}
+          onClick={onSelect}
+        >
           <span className="font-medium">{item.name}</span>
-          <span className="mt-1 block text-[10px] text-muted-foreground">{item.symbol}</span>
+          <span className="ml-1 hidden text-[10px] text-muted-foreground @4xl:inline">
+            {item.symbol}
+          </span>
         </button>
       </td>
       <td className="px-2">
@@ -917,11 +1051,13 @@ function CandidateRow({
         ) : (
           <span className="text-muted-foreground">—</span>
         )}
-        <span className="mt-1 block text-[10px] text-muted-foreground">최고 {item.bestRank}위</span>
+        <span className="ml-1 hidden text-[10px] text-muted-foreground @4xl:inline">
+          최고 {item.bestRank}위
+        </span>
       </td>
       <td className="hidden px-2 text-right @2xl:table-cell">
         {item.hits}회
-        <span className="mt-1 block text-[10px] text-muted-foreground">
+        <span className="ml-1 hidden text-[10px] text-muted-foreground @4xl:inline">
           {clock(item.firstSeenAt)}~{clock(item.lastSeenAt)}
         </span>
       </td>

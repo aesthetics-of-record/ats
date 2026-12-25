@@ -293,7 +293,13 @@ export function DailyChart({
               : '차트 준비 중…'
   return (
     <section className={compact ? 'flex h-full flex-col' : 'p-4'} aria-label="저장된 일봉 차트">
-      <div className={cn('flex flex-wrap items-center gap-x-4 gap-y-2', compact ? 'mb-1' : 'mb-3')}>
+      <div
+        className={cn(
+          'flex flex-wrap items-center gap-y-2',
+          compact ? 'mb-1 shrink-0 gap-x-1.5' : 'mb-3 gap-x-4',
+        )}
+      >
+        {compact && <h3 className="text-xs font-semibold">차트</h3>}
         {controls}
         <fieldset aria-label="봉 주기" className="flex gap-1 rounded-lg bg-muted/60 p-0.5">
           <select
@@ -386,7 +392,9 @@ export function DailyChart({
         </fieldset>
       </div>
       {/* Compact: fixed-size body so loading, empty and loaded states never move neighbours. */}
-      <div className={compact ? 'relative min-h-0 flex-1 overflow-hidden' : undefined}>
+      <div
+        className={compact ? 'relative flex min-h-0 flex-1 flex-col overflow-hidden' : undefined}
+      >
         {error && (
           <p role="alert" className="mb-3 text-xs text-destructive">
             {error}

@@ -15,7 +15,7 @@ import {
  * judged again here. Every other buy order is judged once, the first time the account monitor
  * sees it (open or filled), against the buy rules in force then: its order time (Kiwoom `ord_tm`)
  * against the buy window, its symbol against the buy scope (watchlist membership at that moment),
- * and its amount against the pyramiding cap (that share of 추정자산 at that moment). The verdict
+ * its ready-list daily limits against daily volume and 3-minute turnover, and its amount against the pyramiding cap (that share of 추정자산 at that moment). The verdict
  * is kept for the day, so later edits never re-judge a past buy, and shares bought within the
  * rules are never sold for being held past the window or into the next day.
  */
@@ -31,6 +31,8 @@ export interface BuyCheck {
   source: 'app' | 'external'
   /** Time or symbol rule the buy broke at its order time: every filled share is sold. */
   violation?: OrderRuleViolation
+  /** Still awaiting volume or turnover data. The other rules and cap are already locked in. */
+  pendingReady?: boolean
   /** Pyramiding cap (won) when first seen: filled shares above it are sold. */
   cap?: number
   /** Filled shares above `cap` at the last check, for display. */
@@ -53,6 +55,8 @@ export interface ForceSellRecord {
   message: string
 }
 export interface ForceSellState {
+  /** 2: buys of an earlier session can no longer be recorded as this day's. */
+  version?: 2
   /** KST trading day (YYYYMMDD) the checks and sells belong to. */
   day: string
   /** Today's buy orders by normalized order number. */
@@ -128,19 +132,29 @@ export function judgeBuy(
   settings: TradingSettingsInput,
   watch: WatchScope | undefined,
   assets: number | null | undefined,
+  day?: string,
 ): BuyCheck | undefined {
   if (settings.symbols.buy !== 'any' && !watch) return undefined
   const capped = settings.pyramiding.enabled
-  if (capped && !(assets && assets > 0)) return undefined
   const clock = clockOf(trade.time)
   // Without an order time only the symbol rule can be judged.
-  const violation = ruleViolationAt(
+  let violation = ruleViolationAt(
     clock ? settings : { ...settings, buyWindow: { ...settings.buyWindow, enabled: false } },
     'buy',
     trade.symbol,
     watch,
     clock ?? '',
+    day && clock ? day + trade.time : undefined,
   )
+  if (
+    day &&
+    !clock &&
+    (violation?.code === 'READY_BUY_PENDING' || violation?.code === 'READY_BUY_REQUIRED')
+  )
+    violation = undefined
+  const pendingReady = violation?.code === 'READY_BUY_PENDING'
+  if (pendingReady) violation = undefined
+  if (capped && !violation && !(assets && assets > 0)) return undefined
   const check: BuyCheck = {
     orderNumber: trade.orderNumber,
     symbol: trade.symbol,
@@ -149,8 +163,10 @@ export function judgeBuy(
     source: 'external',
     enforced: false,
   }
+  if (pendingReady && settings.forceSell.enabled && !trade.sideText.includes('신용'))
+    check.pendingReady = true
   if (violation) check.violation = violation
-  if (capped)
+  if (capped && assets && assets > 0)
     check.cap = Number(
       buyLimitAmount(BigInt(Math.floor(assets ?? 0)), settings.pyramiding.maxBuyPercent),
     )
@@ -217,6 +233,17 @@ export function forceSellPlan(input: {
   const plan: ForceSellItem[] = []
   for (const symbol of symbols) {
     const openSells = openOrders.filter((order) => order.symbol === symbol && order.side === 'sell')
+    const held = holdings.find((holding) => holding.symbol === symbol)?.quantity ?? 0
+    // Carried shares sold while ATS was closed are gone: today's buys must not stand in for them.
+    const heldBefore = trades
+      .filter((trade) => trade.symbol === symbol)
+      .reduce(
+        (sum, trade) =>
+          sum +
+          (trade.side === 'sell' ? trade.filledQuantity : 0) -
+          (trade.side === 'buy' ? trade.filledQuantity : 0),
+        held,
+      )
     const events = [
       ...trades
         .filter((trade) => trade.symbol === symbol && trade.side !== 'other')
@@ -228,12 +255,15 @@ export function forceSellPlan(input: {
       ...openSells.map((order) => ({ time: order.time, buy: false, quantity: order.remaining })),
       ...carried
         .filter((item) => item.symbol === symbol)
-        .map((item) => ({ time: '000000', buy: true, quantity: item.quantity })),
+        .map((item) => ({
+          time: '000000',
+          buy: true,
+          quantity: Math.max(0, Math.min(item.quantity, heldBefore)),
+        })),
     ].sort((a, b) => a.time.localeCompare(b.time) || Number(b.buy) - Number(a.buy))
     let excess = 0
     for (const event of events)
       excess = event.buy ? excess + event.quantity : Math.max(0, excess - event.quantity)
-    const held = holdings.find((holding) => holding.symbol === symbol)?.quantity ?? 0
     const locked = openSells.reduce((sum, order) => sum + order.remaining, 0)
     const quantity = Math.min(excess, held - locked)
     if (quantity > 0)

@@ -66,6 +66,12 @@ export interface AccountSnapshot {
   errors: { holdings?: string; trades?: string; openOrders?: string }
   /** Why collection is idle (no broker connection, etc.). */
   idle?: string
+  /** Why the listed trades or orders were left out: they can't be confirmed as today's. */
+  priorSession?: string
+  /** Order keys Kiwoom last listed on `day`, whichever session they belong to. */
+  listed?: string[]
+  /** Order keys listed on an earlier day: seen again, they can't be this day's. */
+  previous?: string[]
 }
 
 /** Kiwoom numeric strings: signed, zero-padded, possibly with commas. */

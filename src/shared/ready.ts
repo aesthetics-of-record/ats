@@ -11,7 +11,7 @@ import type { ModelConfig } from './models.ts'
 import { extractJson } from './news.ts'
 
 /**
- * 준비된 종목 (ready list): the second-stage list of stocks cleared for trading. Stocks enter it
+ * 준비된 종목 (ready list): the second-stage list of stocks being considered for trading. Stocks enter it
  * only when they pass the registration rules; while listed they are watched for intraday
  * anomalies and analysed by an AI agent on a schedule.
  */
@@ -542,7 +542,7 @@ export const READY_SESSIONS: { value: ReadySession; label: string; hint: string 
 ]
 export const SIGNAL_INTERVALS = [5, 10, 15, 30, 60] as const
 
-export interface ReadySignalSettings {
+export interface ReadySignalMonitor {
   enabled: boolean
   /** How often every ready stock's minute bars are checked. */
   intervalSeconds: number
@@ -551,10 +551,26 @@ export interface ReadySignalSettings {
   cooldownMinutes: number
   /** Skip the opening (09:00) and closing (15:30) auction bars for the volume-spike signal. */
   excludeAuction: boolean
-  /** A 1-minute bar's volume vs the average of the `window` minutes before it. */
-  volumeSpike: { enabled: boolean; window: number; multiple: number; minAmount: number }
-  /** Trade value (억원) summed over the last `minutes` minutes. */
-  valueBurst: { enabled: boolean; minutes: number; amount: number }
+}
+
+/** A complete set belongs to one ready stock. Never infer confirmation from the defaults. */
+export interface ReadySignalConditions {
+  /**
+   * A 1-minute bar's volume vs the average of the `window` minutes before it. With `bullishOnly`
+   * the bar must also be a rising candle (close above open).
+   */
+  volumeSpike: {
+    enabled: boolean
+    window: number
+    multiple: number
+    minAmount: number
+    bullishOnly: boolean
+  }
+  /**
+   * Trade value (억원) summed over the last `minutes` minutes. With `bullishOnly` those minutes
+   * taken as one candle must rise (latest close above the open of the first of them).
+   */
+  valueBurst: { enabled: boolean; minutes: number; amount: number; bullishOnly: boolean }
   /** Price change over the last `minutes` minutes. */
   priceMove: {
     enabled: boolean
@@ -562,75 +578,115 @@ export interface ReadySignalSettings {
     ratio: number
     direction: 'up' | 'down' | 'both'
   }
-  /** A new day high after the previous high stood for `quietMinutes`. */
-  dayHigh: { enabled: boolean; quietMinutes: number }
+  /**
+   * A new day high after the previous high stood for `quietMinutes`. That high must be at least
+   * `minRatio` percent above the previous close (0: any high); with `bullishOnly` the bar that
+   * breaks it must also be a rising candle.
+   */
+  dayHigh: { enabled: boolean; quietMinutes: number; minRatio: number; bullishOnly: boolean }
 }
 
-export function defaultSignalSettings(): ReadySignalSettings {
+export type ReadySignalSettings = ReadySignalMonitor & ReadySignalConditions
+
+export function defaultSignalMonitor(): ReadySignalMonitor {
   return {
     enabled: true,
     intervalSeconds: 10,
     session: 'extended',
     cooldownMinutes: 10,
     excludeAuction: true,
-    volumeSpike: { enabled: true, window: 20, multiple: 5, minAmount: 3 },
-    valueBurst: { enabled: true, minutes: 3, amount: 30 },
-    priceMove: { enabled: true, minutes: 3, ratio: 3, direction: 'up' },
-    dayHigh: { enabled: false, quietMinutes: 30 },
   }
 }
 
-export function parseSignalSettings(value: unknown): ReadySignalSettings {
-  const input = value as Partial<ReadySignalSettings> | undefined
-  const fail = (): never => {
-    throw new Error('특이점 감지 설정을 확인해 주세요.')
+/** Shown in the editor before the first explicit save, never used as a fallback during monitoring. */
+export function defaultSignalConditions(): ReadySignalConditions {
+  return {
+    volumeSpike: { enabled: true, window: 20, multiple: 4, minAmount: 20, bullishOnly: true },
+    valueBurst: { enabled: true, minutes: 3, amount: 50, bullishOnly: true },
+    priceMove: { enabled: true, minutes: 1, ratio: 4, direction: 'up' },
+    dayHigh: { enabled: true, quietMinutes: 10, minRatio: 12, bullishOnly: false },
   }
-  if (!input || typeof input !== 'object') return fail()
-  const spike = input.volumeSpike
-  const burst = input.valueBurst
-  const move = input.priceMove
-  const high = input.dayHigh
+}
+
+export function enabledSignalCount(conditions?: ReadySignalConditions) {
+  return conditions ? SIGNAL_KINDS.filter((kind) => conditions[kind].enabled).length : 0
+}
+
+export function defaultSignalSettings(): ReadySignalSettings {
+  return { ...defaultSignalMonitor(), ...defaultSignalConditions() }
+}
+
+export function parseSignalMonitor(value: unknown): ReadySignalMonitor {
+  const input = value as Partial<ReadySignalMonitor> | undefined
   if (
+    !input ||
     typeof input.enabled !== 'boolean' ||
     typeof input.excludeAuction !== 'boolean' ||
-    !READY_SESSIONS.some((item) => item.value === input.session) ||
-    !spike ||
-    !burst ||
-    !move ||
-    !high ||
-    typeof spike.enabled !== 'boolean' ||
-    typeof burst.enabled !== 'boolean' ||
-    typeof move.enabled !== 'boolean' ||
-    typeof high.enabled !== 'boolean' ||
-    !['up', 'down', 'both'].includes(move.direction)
+    !READY_SESSIONS.some((item) => item.value === input.session)
   )
-    return fail()
+    throw new Error('특이점 감시 설정을 확인해 주세요.')
   return {
     enabled: input.enabled,
     intervalSeconds: integer(input.intervalSeconds, 5, 300, '확인 주기는 5~300초입니다.'),
     session: input.session as ReadySession,
     cooldownMinutes: integer(input.cooldownMinutes, 1, 240, '재알림 간격은 1~240분입니다.'),
     excludeAuction: input.excludeAuction,
+  }
+}
+
+export function parseSignalConditions(value: unknown): ReadySignalConditions {
+  const input = value as Partial<ReadySignalConditions> | undefined
+  const spike = input?.volumeSpike
+  const burst = input?.valueBurst
+  const move = input?.priceMove
+  const high = input?.dayHigh
+  if (
+    !spike ||
+    !burst ||
+    !move ||
+    !high ||
+    ![
+      spike.enabled,
+      burst.enabled,
+      move.enabled,
+      high.enabled,
+      spike.bullishOnly,
+      burst.bullishOnly,
+      high.bullishOnly,
+    ].every((value) => typeof value === 'boolean') ||
+    !['up', 'down', 'both'].includes(move.direction)
+  )
+    throw new Error('종목별 특이점 감지 조건을 모두 확인해 주세요.')
+  const threshold = (value: number, min: number, max: number, message: string) => {
+    const rounded = decimal(value, min, max, message)
+    if (rounded !== value) throw new Error('특이점 감지 기준은 소수 둘째 자리까지 입력해 주세요.')
+    return value
+  }
+  return {
     volumeSpike: {
       enabled: spike.enabled,
       window: integer(spike.window, 3, 120, '비교 구간은 3~120분입니다.'),
-      multiple: decimal(spike.multiple, 1.5, 1000, '거래량 배수는 1.5~1,000배입니다.'),
-      minAmount: decimal(spike.minAmount, 0, 100_000, '최소 거래대금을 확인해 주세요.'),
+      multiple: threshold(spike.multiple, 1.5, 1000, '거래량 배수는 1.5~1,000배입니다.'),
+      minAmount: threshold(spike.minAmount, 0, 100_000, '1분 거래대금은 0~100,000억 원입니다.'),
+      bullishOnly: spike.bullishOnly,
     },
     valueBurst: {
       enabled: burst.enabled,
       minutes: integer(burst.minutes, 1, 60, '거래대금 구간은 1~60분입니다.'),
-      amount: decimal(burst.amount, 0.1, 1_000_000, '거래대금 기준을 확인해 주세요.'),
+      amount: threshold(burst.amount, 0.1, 1_000_000, '거래대금 합계는 0.1~1,000,000억 원입니다.'),
+      bullishOnly: burst.bullishOnly,
     },
     priceMove: {
       enabled: move.enabled,
       minutes: integer(move.minutes, 1, 60, '등락 구간은 1~60분입니다.'),
-      ratio: decimal(move.ratio, 0.5, 30, '등락률은 0.5~30%입니다.'),
+      ratio: threshold(move.ratio, 0.5, 30, '등락률은 0.5~30%입니다.'),
       direction: move.direction,
     },
     dayHigh: {
       enabled: high.enabled,
       quietMinutes: integer(high.quietMinutes, 1, 390, '고가 유지 시간은 1~390분입니다.'),
+      minRatio: threshold(high.minRatio, 0, 30, '당일 고가 등락률은 0~30%입니다.'),
+      bullishOnly: high.bullishOnly,
     },
   }
 }
@@ -673,12 +729,14 @@ const shortEok = (won: number) => {
 /**
  * Anomalies in today's 1-minute bars (oldest first). Bars from `since` on are judged, at most the
  * last three, so a bar that closed between two checks is not missed; without `since` only the
- * latest bar is. The caller applies the per-stock cooldown.
+ * latest bar is. The caller applies the per-stock cooldown. `previousClose` is what the day-high
+ * signal measures a high against; without it a minimum ratio cannot be met.
  */
 export function detectSignals(
   bars: MinuteBar[],
   settings: ReadySignalSettings,
   since?: string,
+  previousClose?: number | null,
 ): DetectedSignal[] {
   const last = bars.at(-1)
   if (!last) return []
@@ -702,7 +760,8 @@ export function detectSignals(
       spike.enabled &&
       bar.volume > 0 &&
       earlier.length &&
-      !(settings.excludeAuction && auction)
+      !(settings.excludeAuction && auction) &&
+      !(spike.bullishOnly && bar.close <= bar.open)
     ) {
       let sum = 0
       for (const item of earlier) {
@@ -715,7 +774,11 @@ export function detectSignals(
       const span = Math.max(1, Math.min(spike.window, minute - first))
       const average = sum / span
       const value = minuteValue(bar)
-      if (value >= spike.minAmount * 1e8 && bar.volume >= average * spike.multiple) {
+      // Compare integer quantities before division so an exact custom threshold still qualifies.
+      if (
+        value >= Math.round(spike.minAmount * 1e8) &&
+        bar.volume * span * 100 >= sum * Math.round(spike.multiple * 100)
+      ) {
         const multiple = average > 0 ? bar.volume / average : 0
         found.set('volumeSpike', {
           kind: 'volumeSpike',
@@ -733,12 +796,15 @@ export function detectSignals(
     const burst = settings.valueBurst
     if (burst.enabled) {
       let sum = 0
+      // Open of the oldest bar in the window: the window is judged as one candle.
+      let open = bar.open
       for (let other = index; other >= 0; other--) {
         const at = minuteOf(today[other].time)
         if (at <= minute - burst.minutes) break
         sum += minuteValue(today[other])
+        open = today[other].open
       }
-      if (sum >= burst.amount * 1e8)
+      if (sum >= Math.round(burst.amount * 1e8) && !(burst.bullishOnly && bar.close <= open))
         found.set('valueBurst', {
           kind: 'valueBurst',
           time: bar.time,
@@ -753,7 +819,7 @@ export function detectSignals(
         earlier.findLast((item) => minuteOf(item.time) <= minute - move.minutes)?.close ??
         today[0].open
       if (base > 0) {
-        const ratio = (bar.close / base - 1) * 100
+        const ratio = ((bar.close - base) * 100) / base
         const up = move.direction !== 'down' && ratio >= move.ratio
         const down = move.direction !== 'up' && ratio <= -move.ratio
         if (up || down)
@@ -767,16 +833,32 @@ export function detectSignals(
       }
     }
     const high = settings.dayHigh
-    if (high.enabled && earlier.length && minute - first >= high.quietMinutes) {
+    if (
+      high.enabled &&
+      earlier.length &&
+      minute - first >= high.quietMinutes &&
+      !(high.bullishOnly && bar.close <= bar.open)
+    ) {
       let peak = earlier[0]
       for (const item of earlier) if (item.high >= peak.high) peak = item
-      if (bar.high > peak.high && minute - minuteOf(peak.time) >= high.quietMinutes)
+      // How far above the previous close the high that is being broken stood.
+      const ratio =
+        previousClose && previousClose > 0
+          ? ((peak.high - previousClose) * 100) / previousClose
+          : undefined
+      if (
+        bar.high > peak.high &&
+        minute - minuteOf(peak.time) >= high.quietMinutes &&
+        (high.minRatio <= 0 || (ratio !== undefined && ratio >= high.minRatio))
+      )
         found.set('dayHigh', {
           kind: 'dayHigh',
           time: bar.time,
           price: bar.close,
           value: bar.high,
-          text: `당일 고가 ${peak.high.toLocaleString('ko-KR')}원 돌파 · ${minute - minuteOf(peak.time)}분 만의 신고가`,
+          text: `당일 고가 ${peak.high.toLocaleString('ko-KR')}원${
+            ratio === undefined ? '' : `(${percent(ratio)})`
+          } 돌파 · ${minute - minuteOf(peak.time)}분 만의 신고가`,
         })
     }
   }
@@ -1061,11 +1143,11 @@ export function analysisAlerts(notify: ReadyAiSettings['notify'], result: ReadyA
 
 export interface ReadySettings {
   rules: ReadyRules
-  signals: ReadySignalSettings
+  signals: ReadySignalMonitor
   ai: ReadyAiSettings
 }
 export function defaultReadySettings(): ReadySettings {
-  return { rules: defaultReadyRules(), signals: defaultSignalSettings(), ai: defaultAiSettings() }
+  return { rules: defaultReadyRules(), signals: defaultSignalMonitor(), ai: defaultAiSettings() }
 }
 
 export interface ReadyState {
@@ -1097,7 +1179,7 @@ export interface ReadyState {
 
 export type ReadyCommand =
   | { type: 'rules'; rules: ReadyRules }
-  | { type: 'signals'; signals: ReadySignalSettings }
+  | { type: 'signals'; signals: ReadySignalMonitor }
   | { type: 'ai'; ai: Partial<ReadyAiSettings> }
   /** Analyse one ready stock now, or all of them. */
   | { type: 'analyze'; symbol?: string }
@@ -1112,7 +1194,7 @@ export function parseReadyCommand(value: unknown): ReadyCommand {
   const command = value as Record<string, unknown>
   if (command.type === 'rules') return { type: 'rules', rules: parseReadyRules(command.rules) }
   if (command.type === 'signals')
-    return { type: 'signals', signals: parseSignalSettings(command.signals) }
+    return { type: 'signals', signals: parseSignalMonitor(command.signals) }
   if (command.type === 'ai') return { type: 'ai', ai: parseAiSettings(command.ai) }
   if (command.type === 'recheck' || command.type === 'clear-signals') return { type: command.type }
   if (command.type === 'analyze' || command.type === 'cancel') {

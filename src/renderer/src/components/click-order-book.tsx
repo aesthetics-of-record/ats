@@ -1,6 +1,6 @@
 import { Dialog } from '@base-ui/react/dialog'
 import { Check, LoaderCircle, X } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import {
   averageLevel,
@@ -8,11 +8,14 @@ import {
   orderBookLevels,
   record,
   staticViPrices,
+  trendClass,
   viReference,
 } from '@/lib/market-format'
 import { cn } from '@/lib/utils'
 import type { OpenOrder, OrderChange, OrderReceipt, StockOrder } from '../../../shared/orders'
 import type { MarketTrade } from '../../../shared/realtime'
+import type { StockQuote } from '../../../shared/stock-cache'
+import { automaticOrderQuantity } from '../../../shared/trading-settings'
 import type { WidgetState } from '../../../shared/widgets'
 import { useAccount } from '../lib/use-account'
 import { useQuotes } from '../lib/use-quotes'
@@ -23,7 +26,7 @@ import { useVi } from '../lib/use-vi'
 
 type Side = 'buy' | 'sell'
 type Pending =
-  | { kind: 'order'; order: StockOrder }
+  | { kind: 'order'; order: StockOrder; auto: boolean }
   | { kind: 'cancel'; side: Side; price: string; orders: OpenOrder[] }
 
 const DIGITS = /^[1-9]\d{0,8}$/
@@ -32,13 +35,8 @@ const plain = (value: unknown) =>
     .trim()
     .replace(/^[+-]/, '')
 const won = (value: bigint | string | number) => `${brokerNumber(String(value))}원`
-/** Short Korean amount for tight labels: 2,500,000 -> 250만원, 120,000,000 -> 1.2억원. */
-function shortWon(value: bigint) {
-  if (value >= 100_000_000n)
-    return `${(Number(value / 1_000_000n) / 100).toLocaleString('ko-KR', { maximumFractionDigits: 2 })}억원`
-  if (value >= 10_000n) return `${(value / 10_000n).toLocaleString('ko-KR')}만원`
-  return won(value)
-}
+const MODE_KEY = 'ats:order-quantity-mode'
+type QuantityMode = 'auto' | 'manual'
 
 /** Today's open/high/low marks: a coloured box on the matching price and a legend entry. */
 const MARKS = [
@@ -75,7 +73,11 @@ export function ClickOrderBook({
   fetchedAt,
   disabled,
   trades = [],
+  sidebarQuotes,
+  status,
 }: {
+  status?: string
+  sidebarQuotes?: Record<string, StockQuote>
   value: unknown
   state: WidgetState
   fetchedAt: string
@@ -86,16 +88,31 @@ export function ClickOrderBook({
   const rows = orderBookLevels(data)
   const [revision, setRevision] = useState(0)
   const trading = useTrading(state.symbol, !disabled, revision)
-  const settings = useTradingSettings().state
-  const quote = useQuotes([state.symbol])[state.symbol]
+  const { state: settings, error: settingsError } = useTradingSettings()
+  const strategy = settings?.pyramiding
+  const { refresh } = trading
+  const previousPercent = useRef<number | undefined>(undefined)
+  const percent = strategy?.enabled ? strategy.maxBuyPercent : 0
+  useEffect(() => {
+    if (!strategy) return
+    if (previousPercent.current !== undefined && previousPercent.current !== percent) refresh()
+    previousPercent.current = percent
+  }, [strategy, percent, refresh])
+  const standaloneQuotes = useQuotes(sidebarQuotes ? [] : [state.symbol])
+  const quote = (sidebarQuotes ?? standaloneQuotes)[state.symbol]
   const bars = useTodayBars(state.symbol)
   const today = bars[state.venue === 'SOR' ? 'KRX_NXT' : state.venue]
   // ETF/ETN follow different VI rules; only stocks get VI prices.
   const fund = /ETF|ETN/.test(quote?.market ?? '')
   const vi = useVi(state.symbol, !disabled && Boolean(quote) && !fund)
-  const holding = useAccount()?.holdings?.find((item) => item.symbol === state.symbol)
-  const [quantity, setQuantity] = useState('1')
-  const [selected, setSelected] = useState('')
+  const account = useAccount()
+  const holding = account?.holdings?.find((item) => item.symbol === state.symbol)
+  const [mode, setMode] = useState<QuantityMode>(() =>
+    localStorage.getItem(MODE_KEY) === 'manual' ? 'manual' : 'auto',
+  )
+  const auto = mode === 'auto' && strategy?.enabled === true
+  const [manualQuantity, setManualQuantity] = useState('1')
+  const [selection, setSelection] = useState<{ price: string; tick: string }>()
   const [pending, setPending] = useState<Pending>()
   const [receipt, setReceipt] = useState<OrderReceipt>()
   const [notice, setNotice] = useState<{ tone: 'ok' | 'error'; text: string }>()
@@ -103,12 +120,33 @@ export function ClickOrderBook({
   const lock = useRef(false)
 
   const last = trades[0]?.price ? plain(trades[0].price) : quote?.price ? String(quote.price) : ''
+  // Preview a clicked level until the next trade. Submissions always use their own row.
+  const tick = `${trades[0]?.id ?? ''}:${last}`
+  const selected = selection?.tick === tick ? selection.price : ''
+  const setSelected = (price: string) => setSelection({ price, tick })
   const base = quote?.price != null && quote.change != null ? quote.price - quote.change : undefined
   const maxRemaining = Math.max(1, ...rows.map((row) => Math.abs(Number(row.quantity)) || 0))
   const limit = trading.data?.buyLimit
   const maxAmount = limit?.enabled && limit.maxAmount ? BigInt(limit.maxAmount) : undefined
   const maxQuantity = (price: string) =>
     maxAmount !== undefined && DIGITS.test(price) ? maxAmount / BigInt(price) : undefined
+
+  function quantityAt(price: string) {
+    const updated = Date.parse(account?.updated.holdings ?? '')
+    if (
+      !strategy?.enabled ||
+      !limit?.enabled ||
+      limit.percent !== strategy.maxBuyPercent ||
+      disabled ||
+      trading.error ||
+      account?.idle ||
+      account?.errors.holdings ||
+      !Number.isFinite(updated) ||
+      Date.now() - updated > 30_000
+    )
+      return ''
+    return automaticOrderQuantity(account?.summary?.assets, limit.percent, maxAmount, price)
+  }
 
   // My open orders by side and price.
   const mine = new Map<string, OpenOrder[]>()
@@ -222,10 +260,16 @@ export function ClickOrderBook({
   function request(side: Side, price: string) {
     setSelected(price)
     setNotice(undefined)
+    if (!settings) return fail(settingsError ?? '주문 설정을 확인 중입니다.')
+    const quantity = auto ? quantityAt(price) : manualQuantity
+    if (auto && !quantity)
+      return fail('최신 추정자산과 피라미딩 한도를 확인한 뒤 다시 시도해 주세요.')
+    if (auto && quantity === '0')
+      return fail('이 가격에서 자동 수량이 0주입니다. 추정자산과 피라미딩 비율을 확인해 주세요.')
     if (!DIGITS.test(quantity)) return fail('주문 수량을 1주 이상 입력해 주세요.')
-    // Symbol rules don't change by the minute; the main process re-checks every rule anyway.
+    // The main process also re-checks the current buy conditions immediately before sending.
     const blocked = trading.data?.blocked?.[side]
-    if (blocked?.code === 'SYMBOL_NOT_ALLOWED') return fail(blocked.message)
+    if (blocked && blocked.code !== 'BUY_OUTSIDE_WINDOW') return fail(blocked.message)
     if (disabled || Date.now() - Date.parse(fetchedAt) > 30_000)
       return fail('실시간 호가가 연결된 뒤 다시 주문해 주세요.')
     if (side === 'buy' && limit?.enabled) {
@@ -248,8 +292,8 @@ export function ClickOrderBook({
       quantity,
     }
     setReceipt(undefined)
-    if (settings?.confirmOrders === false) void send({ kind: 'order', order })
-    else setPending({ kind: 'order', order })
+    if (settings?.confirmOrders === false) void send({ kind: 'order', order, auto })
+    else setPending({ kind: 'order', order, auto })
   }
   function requestCancel(side: Side, price: string) {
     const orders = (mine.get(`${side}:${price}`) ?? []).filter((order) => order.venue)
@@ -266,6 +310,13 @@ export function ClickOrderBook({
     setSending(true)
     try {
       if (action.kind === 'order') {
+        if (action.auto && action.order.side === 'buy') {
+          const available = quantityAt(action.order.price)
+          if (!available || BigInt(available) < BigInt(action.order.quantity)) {
+            setPending(undefined)
+            return fail('자동 수량이 변경되었습니다. 수량 확인 후 다시 주문해 주세요.')
+          }
+        }
         const result = await window.desktop.submitOrder(action.order).catch(
           (cause): OrderReceipt => ({
             status: 'rejected',
@@ -319,13 +370,93 @@ export function ClickOrderBook({
     }
   }
 
-  const amount =
-    DIGITS.test(selected) && DIGITS.test(quantity) ? BigInt(selected) * BigInt(quantity) : undefined
-  const venue = state.venue === 'SOR' ? '통합' : state.venue
+  const current = Number(last)
+  const change = base && current ? ((current - base) / base) * 100 : quote?.ratio
+  const displayPrice = selected || last
+  const quantity = auto ? quantityAt(displayPrice) : manualQuantity
+  const autoHint = !strategy?.enabled
+    ? '피라미딩 전략을 켜면 사용할 수 있습니다.'
+    : !quantity
+      ? '최신 추정자산과 피라미딩 한도, 현재가를 확인해 주세요.'
+      : `${won(displayPrice)} 기준 · 전체 추정자산의 ${Number(Math.max(0, strategy.maxBuyPercent - 1).toFixed(1))}% 이내`
   return (
-    <section aria-label="클릭 호가 주문" className="text-[11px] tabular-nums">
-      <div className="overflow-hidden rounded-lg border border-border/70">
-        <div className="grid grid-cols-[48px_1fr_80px_1fr_48px] border-b bg-muted/35 py-1.5 text-center text-[10px] text-muted-foreground">
+    <section aria-label="클릭 호가 주문" className="text-[11px] leading-4 tabular-nums">
+      <div className="market-quote flex h-8 items-center gap-1.5 whitespace-nowrap">
+        {sidebarQuotes ? (
+          <h3 className="flex min-w-0 items-center gap-1.5 text-xs font-semibold">
+            호가
+            <span
+              role="img"
+              aria-label={status}
+              title={status}
+              className={cn(
+                'size-1.5 shrink-0 rounded-full',
+                status === '실시간' ? 'bg-emerald-500' : 'bg-amber-500',
+              )}
+            />
+            <span className={cn('text-[13px]', trendClass(change))}>{brokerNumber(last)}</span>
+            <span className={cn('truncate text-[11px] font-medium', trendClass(change))}>
+              {status !== '실시간'
+                ? status
+                : change == null
+                  ? '—'
+                  : `${change > 0 ? '+' : ''}${change.toFixed(2)}%`}
+            </span>
+          </h3>
+        ) : (
+          <span className="text-muted-foreground">수량</span>
+        )}
+        <label
+          className="ml-auto flex h-[22px] shrink-0 items-center gap-1 rounded-md border border-input px-1.5 focus-within:border-ring"
+          title={auto ? autoHint : undefined}
+        >
+          <input
+            id={`click-quantity-${state.symbol}`}
+            aria-label="주문 수량"
+            value={settings ? quantity : ''}
+            placeholder="—"
+            readOnly={auto || !settings}
+            inputMode="numeric"
+            onChange={(event) =>
+              setManualQuantity(event.target.value.replace(/\D/g, '').slice(0, 9))
+            }
+            onFocus={(event) => event.target.select()}
+            className="w-[62px] bg-transparent text-right text-xs font-medium tabular-nums outline-none"
+          />
+          <span className="text-[10px] text-muted-foreground">주</span>
+        </label>
+        <fieldset
+          aria-label="수량 입력 방식"
+          className="flex h-[22px] shrink-0 rounded-md bg-muted p-0.5 text-[10px] font-medium"
+        >
+          {(['auto', 'manual'] as const).map((key) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={auto === (key === 'auto')}
+              disabled={!settings || (key === 'auto' && !strategy?.enabled)}
+              title={key === 'auto' ? autoHint : '수량 직접 입력'}
+              onClick={() => {
+                setMode(key)
+                localStorage.setItem(MODE_KEY, key)
+                setNotice(undefined)
+              }}
+              className="rounded-[4px] px-1.5 text-muted-foreground transition-colors aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm disabled:opacity-40"
+            >
+              {key === 'auto' ? '자동' : '수동'}
+            </button>
+          ))}
+        </fieldset>
+      </div>
+      <div
+        className={cn(
+          'overflow-hidden rounded-md border border-border/70',
+          sidebarQuotes
+            ? '[--levels:42px_minmax(0,1fr)_74px_minmax(0,1fr)_42px]'
+            : '[--levels:48px_1fr_80px_1fr_48px]',
+        )}
+      >
+        <div className="market-book-caption grid grid-cols-(--levels) border-b bg-muted/35 py-0.5 text-center text-[10px] text-muted-foreground">
           <span className="text-blue-600 dark:text-blue-400">매도</span>
           <span>잔량</span>
           <span>호가</span>
@@ -346,7 +477,8 @@ export function ClickOrderBook({
               <div
                 key={`${row.side}-${row.level}`}
                 className={cn(
-                  'group grid h-[22px] grid-cols-[48px_1fr_80px_1fr_48px]',
+                  'market-level group grid grid-cols-(--levels)',
+                  sidebarQuotes ? 'h-[18px]' : 'h-[22px]',
                   !ask && row.level === 1 && 'border-t border-border',
                   selected === price && usable && 'bg-muted/70',
                 )}
@@ -405,7 +537,7 @@ export function ClickOrderBook({
                       data-average-dot
                       aria-hidden="true"
                       title={`평단가 ${brokerNumber(holding?.average ?? '')}원`}
-                      className="pointer-events-none absolute top-1/2 right-1.5 size-1.5 -translate-y-1/2 rounded-full bg-amber-500"
+                      className="pointer-events-none absolute top-1/2 right-1 size-1.5 -translate-y-1/2 rounded-full bg-amber-500"
                     />
                   )}
                 </button>
@@ -435,7 +567,7 @@ export function ClickOrderBook({
             )
           })}
         </fieldset>
-        <div className="grid grid-cols-[48px_1fr_80px_1fr_48px] border-t bg-muted/25 py-1.5 text-[10px]">
+        <div className="market-book-caption grid grid-cols-(--levels) border-t bg-muted/25 py-0.5 text-[10px]">
           <span />
           <span className="pr-1.5 text-right text-blue-600 dark:text-blue-400">
             {brokerNumber(data.tot_sel_req, true)}
@@ -448,44 +580,6 @@ export function ClickOrderBook({
         </div>
       </div>
 
-      <div className="mt-2 flex items-center gap-2">
-        <label htmlFor={`click-quantity-${state.symbol}`} className="text-muted-foreground">
-          수량
-        </label>
-        <input
-          id={`click-quantity-${state.symbol}`}
-          value={quantity}
-          inputMode="numeric"
-          onChange={(event) => setQuantity(event.target.value.replace(/\D/g, '').slice(0, 9))}
-          className="h-7 w-20 rounded-md border border-input bg-transparent px-2 text-right text-xs outline-none focus-visible:border-ring"
-        />
-        <span className="text-muted-foreground">주</span>
-        {limit?.enabled && maxQuantity(selected || last) !== undefined && (
-          <Button
-            size="xs"
-            variant="ghost"
-            className="h-6 px-1.5 text-[10px]"
-            onClick={() => setQuantity(String(maxQuantity(selected || last) ?? 0n))}
-          >
-            최대
-          </Button>
-        )}
-        <span className="ml-auto text-right text-muted-foreground">
-          {amount !== undefined ? won(amount) : '호가를 선택하세요'}
-        </span>
-      </div>
-      <p className="mt-1 flex justify-between gap-2 text-[10px] whitespace-nowrap text-muted-foreground">
-        <span className="min-w-0 truncate">
-          {limit?.enabled
-            ? maxAmount !== undefined
-              ? `피라미딩 ${limit.percent}% · 1회 최대 ${shortWon(maxAmount)}`
-              : `피라미딩 ${limit.percent}% · 한도 확인 중`
-            : '피라미딩 꺼짐'}
-        </span>
-        <span className="shrink-0">
-          {venue} 지정가 · 더블클릭 주문{settings?.confirmOrders === false ? ' · 확인창 끔' : ''}
-        </span>
-      </p>
       {notice && (
         <p
           role={notice.tone === 'error' ? 'alert' : 'status'}
@@ -497,6 +591,11 @@ export function ClickOrderBook({
           )}
         >
           {notice.text}
+        </p>
+      )}
+      {settingsError && (
+        <p role="alert" className="mt-1 text-destructive">
+          {settingsError}
         </p>
       )}
       {trading.error && <p className="mt-1 text-[10px] text-destructive">{trading.error}</p>}
@@ -529,7 +628,7 @@ export function ClickOrderBook({
               <ConfirmBody
                 pending={pending}
                 name={state.name || state.symbol}
-                venue={venue}
+                venue={state.venue === 'SOR' ? '통합' : state.venue}
                 receipt={receipt}
                 sending={sending}
                 onConfirm={() => void send(pending)}

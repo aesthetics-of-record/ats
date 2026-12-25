@@ -304,13 +304,13 @@ export function ReadyRulesSettings({
   return (
     <>
       <SettingsGroup
-        title="적용 방식"
-        caption="조건은 준비된 종목에 올릴 때 확인합니다. 조건을 바꿔도 이미 올라가 있는 종목은 자동으로 내려가지 않습니다."
+        title="목록에 올릴 때"
+        caption="기존 종목은 목록에 남습니다. 당일 매수 조건은 종목별로 켜거나 끌 수 있습니다."
       >
         <SettingRow
           label="등록 조건 사용"
           htmlFor="ready-rules-enabled"
-          description="끄면 어떤 종목이든 준비된 종목에 올릴 수 있습니다."
+          description="새로 등록하는 종목에 아래 공통 기준을 적용합니다."
         >
           <SettingsSwitch
             id="ready-rules-enabled"

@@ -558,3 +558,36 @@ test('repeated ordinary errors keep the next cycle at one second without exponen
     now += 1000
   }
 })
+
+test('whether the market traded today comes from stored trade times and survives a restart', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'ats-traded-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  let now = Date.parse('2026-12-24T10:00:00+09:00')
+  const open = async () => {
+    const cache = new StockCache(
+      directory,
+      () => {},
+      (async () => {
+        throw new Error('no network')
+      }) as unknown as typeof fetch,
+      () => now,
+    )
+    await cache.initialize(false)
+    return cache
+  }
+  const empty = await open()
+  assert.equal(empty.tradedToday(), false)
+  await empty.dispose()
+  const db = new DatabaseSync(join(directory, 'quotes.sqlite'))
+  for (let index = 0; index < 20; index++) {
+    const code = String(index).padStart(6, '0')
+    const payload = { code, quoteAt: '2026-12-24T09:59:00+09:00', collectedAt: '' }
+    db.prepare('INSERT INTO quotes VALUES (?,?,?,?)').run(code, code, '', JSON.stringify(payload))
+  }
+  db.close()
+  const cache = await open()
+  assert.equal(cache.tradedToday(), true)
+  now = Date.parse('2026-12-25T10:00:00+09:00')
+  assert.equal(cache.tradedToday(), false, 'Christmas')
+  await cache.dispose()
+})

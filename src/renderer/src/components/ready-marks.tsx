@@ -1,14 +1,17 @@
 import { CircleCheck, CircleX, Clock, LoaderCircle, Zap } from 'lucide-react'
 import {
   describeCondition,
+  enabledSignalCount,
+  READY_SESSIONS,
   type ReadyAnalysis,
   type ReadyCheck,
   type ReadyRules,
   type ReadySignal,
   type ReadyStance,
+  type ReadyState,
   SIGNAL_LABELS,
 } from '../../../shared/ready'
-import { WATCH_TIER_LABELS, type WatchTier } from '../../../shared/watchlist'
+import { WATCH_TIER_LABELS, type WatchStock, type WatchTier } from '../../../shared/watchlist'
 import { cn } from '../lib/utils'
 
 /** "12:03" for an ISO time, in Korean time. */
@@ -23,6 +26,45 @@ export function clockOf(value?: string, seconds = false) {
       })
     : '—'
 }
+/** Distinguish monitoring the market from waiting for a stock to pass its daily limits. */
+export function signalStatus(state: ReadyState | undefined, stocks: WatchStock[]) {
+  if (!state) return { label: '—', detail: undefined, active: false }
+  const {
+    settings: { signals },
+    monitor,
+  } = state
+  if (!signals.enabled)
+    return { label: '꺼짐', detail: '분봉 특이점 알림을 받지 않습니다', active: false }
+  if (!stocks.length)
+    return { label: '대기', detail: '준비된 종목을 등록하면 시작합니다', active: false }
+  const missing = stocks.filter((stock) => !stock.signalConditions).length
+  const enabled = stocks.filter((stock) => enabledSignalCount(stock.signalConditions) > 0)
+  const missingLabel = missing ? `감지 조건 미설정 · ${missing}종목` : undefined
+  if (!enabled.some((stock) => stock.buyLimits)) {
+    if (missingLabel) return { label: '설정 필요', detail: missingLabel, active: false }
+    if (!enabled.length)
+      return { label: '감지 꺼짐', detail: '켜 둔 감지 조건이 없습니다', active: false }
+    return {
+      label: '설정 필요',
+      detail: `당일 매수 조건 미설정 · ${enabled.length}종목`,
+      active: false,
+    }
+  }
+  if (!monitor.watching) {
+    const session = READY_SESSIONS.find((s) => s.value === signals.session)
+    return { label: '감시 대기', detail: missingLabel ?? session?.hint, active: false }
+  }
+  const active = monitor.checked > 0
+  const detail = monitor.lastCheckAt
+    ? `${signals.intervalSeconds}초마다 · ${clockOf(monitor.lastCheckAt, true)} 확인`
+    : `첫 확인 대기 · ${signals.intervalSeconds}초마다`
+  return {
+    label: active ? `감시 중 · ${monitor.checked}종목` : '매수 조건 대기',
+    detail: missingLabel ?? detail,
+    active,
+  }
+}
+
 /** "12:03" for a minute bar time (KST YYYYMMDDHHmmss). */
 export const barClock = (time: string) => `${time.slice(8, 10)}:${time.slice(10, 12)}`
 

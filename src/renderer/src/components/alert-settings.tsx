@@ -6,6 +6,7 @@ import {
   CircleCheck,
   ExternalLink,
   Hash,
+  ImageIcon,
   LoaderCircle,
   MessagesSquare,
   Search,
@@ -167,6 +168,14 @@ const CHANNEL_GUIDE: Record<
   },
 }
 
+const SLACK_BOT_STEPS = [
+  'api.slack.com/apps 에서 지금 Webhook을 만든 앱을 엽니다.',
+  'OAuth & Permissions › Bot Token Scopes에 files:write 를 추가하고, 위쪽의 Install(또는 Reinstall) to Workspace를 누릅니다.',
+  '같은 화면의 Bot User OAuth Token(xoxb-…)을 복사해 붙여 넣습니다.',
+  '알림 채널에서 /invite @앱이름 으로 봇을 채널에 초대합니다.',
+  '채널 이름을 눌러 맨 아래의 채널 ID(C로 시작)를 복사해 붙여 넣습니다. 연결할 때 예시 차트를 한 번 올려 확인합니다.',
+]
+
 function ChannelCard({
   status,
   secure,
@@ -180,10 +189,15 @@ function ChannelCard({
   const info = CHANNEL_GUIDE[id]
   const [secret, setSecret] = useState('')
   const [chatId, setChatId] = useState('')
-  const [busy, setBusy] = useState<'connect' | 'test' | 'chats' | 'chat' | 'disconnect'>()
+  const [busy, setBusy] = useState<
+    'connect' | 'test' | 'chats' | 'chat' | 'disconnect' | 'bot' | 'bot-disconnect'
+  >()
   const [notice, setNotice] = useState<{ ok: boolean; text: string }>()
   const [chats, setChats] = useState<TelegramChat[]>()
   const [replacing, setReplacing] = useState(false)
+  const [botToken, setBotToken] = useState('')
+  const [botChannel, setBotChannel] = useState('')
+  const [botReplacing, setBotReplacing] = useState(false)
   const needsChat = id === 'telegram' && status.configured && !status.chatId
   const live = status.configured && status.enabled && !needsChat
 
@@ -224,6 +238,19 @@ function ChannelCard({
       setNotice({ ok: false, text: ipcError(cause, '채팅을 찾지 못했습니다.') })
     } finally {
       setBusy(undefined)
+    }
+  }
+  async function connectBot() {
+    if (
+      await act(
+        'bot',
+        { type: 'slack-bot', token: botToken, channelId: botChannel },
+        '봇을 연결했습니다. 앞으로 종목 알림에 차트 이미지를 함께 올립니다.',
+      )
+    ) {
+      setBotToken('')
+      setBotChannel('')
+      setBotReplacing(false)
     }
   }
   async function pick(chat: { id: string; title?: string }) {
@@ -416,6 +443,118 @@ function ChannelCard({
                   지정
                 </Button>
               </form>
+            </div>
+          )}
+          {id === 'slack' && (
+            <div className="mt-3.5 rounded-xl bg-muted/45 p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <ImageIcon className="size-3.5 text-muted-foreground" />
+                <span className="text-[12px] font-medium">차트 이미지 첨부</span>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground">
+                  {status.bot
+                    ? [
+                        status.bot.label,
+                        `채널 ${status.bot.channelId}`,
+                        `봇 토큰 ${status.bot.hint}`,
+                        status.bot.lastOkAt
+                          ? `마지막 이미지 ${stamp(status.bot.lastOkAt)}`
+                          : undefined,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')
+                    : 'Webhook은 이미지를 보낼 수 없어 봇 토큰을 연결하면 차트를 올립니다'}
+                </span>
+                {status.bot && !botReplacing && (
+                  <>
+                    <Button size="xs" variant="ghost" onClick={() => setBotReplacing(true)}>
+                      봇 바꾸기
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      className="text-muted-foreground"
+                      disabled={busy === 'bot-disconnect'}
+                      onClick={() =>
+                        void act(
+                          'bot-disconnect',
+                          { type: 'slack-bot-disconnect' },
+                          '봇 연결을 해제했습니다. 알림은 Webhook으로 글만 보냅니다.',
+                        )
+                      }
+                    >
+                      해제
+                    </Button>
+                  </>
+                )}
+              </div>
+              {status.bot?.lastError && (
+                <p className="mt-2 flex items-start gap-1.5 text-[11px] leading-5 text-destructive">
+                  <CircleAlert className="mt-[3px] size-3.5 shrink-0" />
+                  <span>
+                    {status.bot.lastError}
+                    {status.bot.lastErrorAt ? ` (${stamp(status.bot.lastErrorAt)})` : ''}
+                  </span>
+                </p>
+              )}
+              {(!status.bot || botReplacing) && (
+                <>
+                  <form
+                    className="mt-2 flex flex-wrap items-center gap-2"
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      void connectBot()
+                    }}
+                  >
+                    <Input
+                      type="password"
+                      aria-label="Slack 봇 토큰"
+                      placeholder="xoxb-…"
+                      value={botToken}
+                      onChange={(event) => setBotToken(event.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="min-w-48 flex-[2] font-mono"
+                    />
+                    <Input
+                      aria-label="Slack 채널 ID"
+                      placeholder="채널 ID (C…)"
+                      value={botChannel}
+                      onChange={(event) => setBotChannel(event.target.value)}
+                      autoComplete="off"
+                      spellCheck={false}
+                      className="min-w-32 flex-1 font-mono"
+                    />
+                    <Button
+                      type="submit"
+                      size="sm"
+                      variant="outline"
+                      disabled={!botToken.trim() || !botChannel.trim() || !secure || busy === 'bot'}
+                    >
+                      {busy === 'bot' && <LoaderCircle className="animate-spin" />}봇 연결
+                    </Button>
+                    {botReplacing && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => setBotReplacing(false)}
+                      >
+                        취소
+                      </Button>
+                    )}
+                  </form>
+                  <details className="mt-2 text-[11px] leading-5 text-muted-foreground">
+                    <summary className="w-fit cursor-pointer hover:text-foreground">
+                      봇 토큰 만드는 방법
+                    </summary>
+                    <ol className="mt-2 list-decimal space-y-1 pl-4">
+                      {SLACK_BOT_STEPS.map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ol>
+                  </details>
+                </>
+              )}
             </div>
           )}
           <div className="mt-3.5 flex flex-wrap items-center gap-2">
@@ -772,6 +911,17 @@ export function AlertSettings({ onReadySettings }: { onReadySettings: () => void
             : '운영체제 보안 저장소를 사용할 수 없어 채널을 연결할 수 없습니다. 키체인 잠금을 해제한 뒤 앱을 다시 실행해 주세요.'
         }
       >
+        <SettingRow
+          label="종목 알림에 차트·거래대금 첨부"
+          htmlFor="alerts-charts"
+          description="일봉 150개 · 월봉 최대 150개 · 당일 3분봉 전체를 이미지로, 현재 거래대금 · 1년 최고 대비 · 3분봉 최고 거래대금을 글로 함께 보냅니다. Slack은 아래에서 봇 토큰을 연결해야 이미지가 붙습니다."
+        >
+          <SettingsSwitch
+            id="alerts-charts"
+            checked={settings.charts}
+            onCheckedChange={(charts) => save({ charts })}
+          />
+        </SettingRow>
         {CHANNEL_IDS.map((id) => (
           <ChannelCard
             key={id}

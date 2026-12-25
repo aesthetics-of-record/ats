@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite'
 import type { DailyBar, DailyResult } from '../shared/daily-bars.ts'
-import { kstDate, shiftDate } from '../shared/daily-bars.ts'
+import { isDailyDate, kstDate, shiftDate } from '../shared/daily-bars.ts'
 import type {
   MinuteBar,
   MinutePeak,
@@ -9,6 +9,8 @@ import type {
   WatchMarketState,
   WatchMinuteStatus,
 } from '../shared/market-context.ts'
+import { volumeWindowStart } from '../shared/ready-buy.ts'
+import { validPrices } from './stock-charts.ts'
 
 type Venue = 'KRX' | 'NXT'
 type Fetcher = typeof fetch
@@ -108,7 +110,12 @@ export function parseMinuteResponse(text: string, venue: Venue, day: string, las
 export function peakTradeValue(bars: RawBar[], size = PEAK_MINUTES) {
   const buckets = new Map<string, number>()
   for (const bar of bars) {
-    if (!(bar.volume > 0)) continue
+    if (
+      !(bar.volume > 0) ||
+      !Number.isFinite(bar.volume) ||
+      !validPrices(bar.open, bar.high, bar.low, bar.close)
+    )
+      continue
     const minutes = Number(bar.time.slice(8, 10)) * 60 + Number(bar.time.slice(10, 12))
     const start = Math.floor(minutes / size) * size
     const key = `${bar.time.slice(0, 8)}${String(Math.floor(start / 60)).padStart(2, '0')}${String(start % 60).padStart(2, '0')}`
@@ -118,7 +125,7 @@ export function peakTradeValue(bars: RawBar[], size = PEAK_MINUTES) {
   let peak: { value: number; time: string } | undefined
   for (const [time, value] of buckets)
     if (!peak || value > peak.value || (value === peak.value && time < peak.time))
-      peak = { value: Math.round(value), time }
+      peak = { value, time }
   return peak
 }
 
@@ -137,7 +144,7 @@ export interface TodayBar {
 
 /**
  * All-time high (max daily high), 3-year max daily volume and 3-year max close-to-close gain
- * on the integrated (KRX_NXT) series, including today's provisional bar when available.
+ * on the integrated (KRX_NXT) series, with today's provisional bar used for price and gain only.
  */
 export function computeDailyStats(
   history: DailyBar[],
@@ -145,11 +152,17 @@ export function computeDailyStats(
   day: string,
 ): Omit<WatchDailyStats, 'code' | 'computedAt' | 'state'> {
   const bars: TodayBar[] = history
-    .filter((bar) => bar.date < day && bar.quality !== 'provider-inconsistent')
+    .filter(
+      (bar) =>
+        bar.date < day &&
+        !bar.provisional &&
+        bar.quality !== 'provider-inconsistent' &&
+        isDailyDate(bar.date),
+    )
     .sort((a, b) => a.date.localeCompare(b.date))
   const includesToday = !!today && today.close !== null && today.date === day
   if (includesToday && today) bars.push(today)
-  const cutoff = `${Number(day.slice(0, 4)) - 3}${day.slice(4)}`
+  const cutoff = volumeWindowStart(day)
   const result: Omit<WatchDailyStats, 'code' | 'computedAt' | 'state'> = {
     includesToday,
     firstDate: bars[0]?.date,
@@ -161,7 +174,14 @@ export function computeDailyStats(
     if (high !== null && high > 0 && (!result.allTimeHigh || high > result.allTimeHigh.price))
       result.allTimeHigh = { price: high, date: bar.date }
     if (bar.date < cutoff) continue
-    if (bar.volume !== null && (!result.maxVolume3y || bar.volume > result.maxVolume3y.volume))
+    if (
+      bar.date < day &&
+      bar.volume !== null &&
+      Number.isSafeInteger(bar.volume) &&
+      bar.volume > 0 &&
+      validPrices(bar.open, bar.high, bar.low, bar.close) &&
+      (!result.maxVolume3y || bar.volume > result.maxVolume3y.volume)
+    )
       result.maxVolume3y = { volume: bar.volume, date: bar.date }
     const previous = bars[index - 1]?.close
     if (bar.close !== null && previous) {
@@ -195,6 +215,8 @@ interface Task {
   last?: string
   day: string
   ineligible?: boolean
+  /** Time the last successful request began, excluding local history and backfills. */
+  checked?: number
 }
 
 /**
@@ -291,7 +313,7 @@ export class WatchMarketService {
     const day = kstDate(this.now())
     const tracked = new Set([...this.codes, ...this.extra])
     const read = this.db.prepare(
-      "SELECT time,open,high,low,close,volume FROM minute_bars WHERE code=? AND series IN ('KRX','NXT') AND time BETWEEN ? AND ?",
+      "SELECT time,open,high,low,close,volume FROM minute_bars WHERE code=? AND series='KRX_NXT' AND time BETWEEN ? AND ?",
     )
     for (const code of this.dirty) {
       if (!tracked.has(code)) continue
@@ -299,13 +321,22 @@ export class WatchMarketService {
         (row) => ({ ...row, volume: Number(row.volume) }),
       )
       const peak = peakTradeValue(rows)
-      if (peak)
+      if (peak) {
+        const krx = this.tasks.get(`${code}:KRX`)
+        const nxt = this.tasks.get(`${code}:NXT`)
+        // Cached bars may be from before launch. A partial refresh can understate the peak.
+        const verified =
+          krx?.day === day && nxt?.day === day && krx.checked && nxt.checked
+            ? nxt.ineligible
+              ? krx.checked
+              : Math.min(krx.checked, nxt.checked)
+            : undefined
         this.state.peaks[code] = {
           ...peak,
           size: PEAK_MINUTES,
-          checkedAt: new Date(this.now()).toISOString(),
+          checkedAt: verified ? new Date(verified).toISOString() : '',
         } satisfies MinutePeak
-      else delete this.state.peaks[code]
+      } else delete this.state.peaks[code]
     }
     this.dirty.clear()
     for (const [code, peak] of Object.entries(this.state.peaks))
@@ -450,6 +481,7 @@ export class WatchMarketService {
         if (status) status.nxt = 'no'
         task.due = now + 10 * 60_000
       } else {
+        task.ineligible = false
         if (status && venue === 'NXT') status.nxt = 'yes'
         this.store(code, venue, parsed.bars)
         task.last = parsed.bars.at(-1)?.time ?? task.last
@@ -466,6 +498,8 @@ export class WatchMarketService {
                 : 30_000
               : 10 * 60_000)
       }
+      task.checked = now
+      this.dirty.add(code)
       if (status) {
         this.refreshStatus(status, day)
         status.error = undefined
@@ -685,6 +719,14 @@ export class WatchMarketService {
           }
         }
         cached = { at: now, day, bars: result.data }
+        // A partial high could let a stock pass too early. Retry on the next stats pass.
+        if (result.truncated || (result.readiness && result.readiness.state !== 'ready')) {
+          const stats = computeDailyStats(cached.bars, await this.todayBar(code), day)
+          delete stats.maxVolume3y
+          delete stats.allTimeHigh
+          this.history.delete(code)
+          return { code, computedAt, state: 'ready', ...stats }
+        }
         this.history.set(code, cached)
       }
       return {

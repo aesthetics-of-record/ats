@@ -24,6 +24,7 @@ export interface WatchRow {
   score?: number | null
   /** Ready list: when its latest anomaly fired today (ISO). */
   signalAt?: string
+  buyStatus?: import('../../../shared/ready-buy').ReadyBuyStatus
 }
 
 export type WatchSort =
@@ -39,10 +40,18 @@ export type WatchSort =
   | 'name'
   | 'score'
   | 'signal'
-export type WatchFilter = 'all' | 'up' | 'down' | 'unpicked' | 'ranked' | 'signaled'
+export type WatchFilter =
+  | 'all'
+  | 'up'
+  | 'down'
+  | 'unpicked'
+  | 'ranked'
+  | 'signaled'
+  | 'passed'
+  | 'unset'
 
 export const WATCH_SORTS: { value: WatchSort; label: string }[] = [
-  { value: 'default', label: '추가한 순' },
+  { value: 'default', label: '등록한 순' },
   { value: 'tradeValue', label: '거래대금 많은 순' },
   { value: 'peak', label: '3분 최고 거래대금 순' },
   { value: 'ratioDesc', label: '등락률 높은 순' },
@@ -79,6 +88,8 @@ export const WATCH_FILTERS: { value: WatchFilter; label: string }[] = [
 ]
 export const READY_FILTERS: { value: WatchFilter; label: string }[] = [
   ...WATCH_FILTERS,
+  { value: 'passed', label: '당일 매수 조건 충족' },
+  { value: 'unset', label: '당일 매수 조건 미설정' },
   { value: 'signaled', label: '오늘 특이점 발생' },
 ]
 export const CANDIDATE_FILTERS: { value: WatchFilter; label: string }[] = [
@@ -117,7 +128,9 @@ export function arrangeRows(rows: WatchRow[], sort: WatchSort, filter: WatchFilt
             ? row.rank !== undefined
             : filter === 'signaled'
               ? row.signalAt !== undefined
-              : true,
+              : filter === 'passed' || filter === 'unset'
+                ? row.buyStatus === filter
+                : true,
   )
   const compare = (a: WatchRow, b: WatchRow) => {
     switch (sort) {

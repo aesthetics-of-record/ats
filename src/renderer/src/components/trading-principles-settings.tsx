@@ -1,6 +1,10 @@
-import { useEffect, useState } from 'react'
+import { Plus, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { SELL_ROUTE_LABELS } from '../../../shared/force-sell'
 import {
+  type BuyWindow,
+  buildBuyWindow,
+  buyPeriods,
   forceSellActive,
   SYMBOL_SCOPE_LABELS,
   SYMBOL_SCOPES,
@@ -14,6 +18,7 @@ import { useTradingSettings } from '../lib/use-trading-settings'
 import { useWatchlist } from '../lib/use-watchlist'
 import { NoteEditor } from './note-editor'
 import { SettingRow, SettingsGroup, SettingsHeader, SettingsSwitch } from './settings-layout'
+import { Button } from './ui/button'
 import { Input } from './ui/input'
 import { NativeSelect, NativeSelectOption } from './ui/native-select'
 
@@ -54,20 +59,151 @@ export function TradingPrinciplesSettings() {
           {error}
         </p>
       )}
-      <OrderRules />
+      <OrderRules hasReady={state.stocks.some((stock) => stock.tier === 'ready')} />
     </>
   )
 }
 
-function OrderRules() {
+/** Stage edits together so an incomplete time cannot briefly open an unintended interval. */
+function BuyHours({
+  window,
+  save,
+}: {
+  window: BuyWindow
+  save: (window: BuyWindow) => Promise<boolean>
+}) {
+  const saved = buyPeriods(window)
+  const [rows, setRows] = useState(() => saved.map((period, id) => ({ ...period, id })))
+  const nextId = useRef(rows.length)
+  const [saving, setSaving] = useState(false)
+  const dirty =
+    rows.length !== saved.length ||
+    rows.some(({ start, end }, i) => start !== saved[i].start || end !== saved[i].end)
+  let next: BuyWindow | undefined
+  let error: string | undefined
+  try {
+    next = buildBuyWindow(window.enabled, rows)
+  } catch (cause) {
+    error = cause instanceof Error ? cause.message : '시간을 확인해 주세요.'
+  }
+  const apply = async (hours: BuyWindow) => {
+    setSaving(true)
+    try {
+      if (await save(hours)) setRows(buyPeriods(hours).map((period, id) => ({ ...period, id })))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <section aria-label="매수 가능 시간 설정">
+      <SettingRow
+        label="매수 가능 시간"
+        htmlFor="rule-buy-window"
+        description={
+          window.enabled
+            ? '지정한 구간에만 매수·매수 정정이 가능합니다. 매도는 시간 제한이 없습니다.'
+            : '꺼짐 · 매수 시간 제한이 없습니다. 저장한 구간은 켜면 적용됩니다.'
+        }
+      >
+        <SettingsSwitch
+          id="rule-buy-window"
+          checked={window.enabled}
+          disabled={saving || dirty}
+          onCheckedChange={(enabled) => void apply({ ...window, enabled })}
+        />
+      </SettingRow>
+      <div className="space-y-2 px-4 pb-4 @min-[520px]/settings:px-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">한국 시각 · 시작 포함, 종료 제외</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={saving || rows.some((r) => !r.start || !r.end)}
+            onClick={() => {
+              const id = nextId.current++
+              setRows([...rows, { id, start: '', end: '' }])
+            }}
+          >
+            <Plus />
+            시간 추가
+          </Button>
+        </div>
+        {rows.map((row, i) => (
+          <div key={row.id} className="flex items-center gap-2">
+            {(['start', 'end'] as const).map((field) => (
+              <div key={field} className="flex min-w-0 flex-1 items-center gap-2">
+                {field === 'end' && (
+                  <span aria-hidden="true" className="text-xs text-muted-foreground">
+                    ~
+                  </span>
+                )}
+                <Input
+                  type="time"
+                  aria-label={`매수 가능 ${i + 1}구간 ${field === 'start' ? '시작' : '끝'} 시각`}
+                  disabled={saving}
+                  value={row[field]}
+                  onChange={(event) => {
+                    const value = event.target.value
+                    setRows(rows.map((r) => (r.id === row.id ? { ...r, [field]: value } : r)))
+                  }}
+                  className="min-w-0 flex-1 tabular-nums"
+                />
+              </div>
+            ))}
+            {rows.length > 1 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`매수 가능 ${i + 1}구간 삭제`}
+                title="구간 삭제"
+                disabled={saving}
+                onClick={() => setRows(rows.filter((r) => r.id !== row.id))}
+              >
+                <X />
+              </Button>
+            )}
+          </div>
+        ))}
+        {dirty && (
+          <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+            <span
+              role="status"
+              className={`mr-auto text-xs ${error ? 'text-destructive' : 'text-muted-foreground'}`}
+            >
+              {error ?? '저장 전에는 기존 설정이 유지됩니다.'}
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              disabled={saving}
+              onClick={() => setRows(saved.map((period, id) => ({ ...period, id })))}
+            >
+              취소
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              disabled={!next || saving}
+              onClick={() => next && void apply(next)}
+            >
+              시간 저장
+            </Button>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}
+
+function OrderRules({ hasReady }: { hasReady: boolean }) {
   const { state, error, save } = useTradingSettings()
   const [percent, setPercent] = useState('')
-  const [hours, setHours] = useState({ start: '', end: '' })
-  const [windowError, setWindowError] = useState<string>()
   useEffect(() => {
     if (!state) return
     setPercent(String(state.pyramiding.maxBuyPercent))
-    setHours({ start: state.buyWindow.start, end: state.buyWindow.end })
   }, [state])
   if (!state) return <p className="mt-6 text-sm text-muted-foreground">주문 조건을 불러오는 중…</p>
   const value = input(state)
@@ -80,17 +216,6 @@ function OrderRules() {
     }
     if (next !== state.pyramiding.maxBuyPercent)
       update({ pyramiding: { ...state.pyramiding, maxBuyPercent: next } })
-  }
-  const commitWindow = (next: { start: string; end: string }) => {
-    setHours(next)
-    if (!/^\d\d:\d\d$/.test(next.start) || !/^\d\d:\d\d$/.test(next.end)) return
-    if (next.start >= next.end) {
-      setWindowError('시작 시각이 끝 시각보다 빨라야 합니다.')
-      return
-    }
-    setWindowError(undefined)
-    if (next.start !== state.buyWindow.start || next.end !== state.buyWindow.end)
-      update({ buyWindow: { ...state.buyWindow, ...next } })
   }
   const scope = (side: 'buy' | 'sell') => (
     <NativeSelect
@@ -112,12 +237,12 @@ function OrderRules() {
     <>
       <SettingsGroup
         title="주문 조건"
-        caption="앱(호가창·AI 에이전트 CLI)에서 내는 새 주문은 조건에 맞지 않으면 키움으로 보내기 전에 거절합니다. 폰·HTS에서 낸 매수는 미리 막을 수 없으므로 아래 강제 매도로 지킵니다. 미체결 주문의 취소는 막지 않으며, 매수 주문의 정정은 매수 가능 시간에만 할 수 있습니다. 켜 둔 조건은 AI 컨텍스트의 매매원칙에도 함께 전달됩니다."
+        caption="앱(호가창·AI 에이전트 CLI)에서 내는 새 주문은 조건에 맞지 않으면 키움으로 보내기 전에 거절합니다. 폰·HTS에서 낸 매수는 미리 막을 수 없으므로 아래 강제 매도로 지킵니다. 미체결 주문의 취소는 막지 않으며, 매수 정정도 같은 매수 조건을 지켜야 합니다. 켜 둔 조건은 AI 컨텍스트의 매매원칙에도 함께 전달됩니다."
       >
         <SettingRow
           label="매수 가능 종목"
           htmlFor="rule-buy-symbols"
-          description="준비된 종목만 고르면 매매하기로 올려 둔 종목만 매수할 수 있습니다. 관심종목은 준비된 종목과 관찰종목을 합친 것이고, 후보군은 오늘 조회순위 1~5위에 든 종목입니다."
+          description="준비된 종목은 오늘의 명분을 O로 저장해야 매수할 수 있습니다. 거래량과 3분봉 거래대금 조건을 꺼도 명분은 필수입니다."
         >
           {scope('buy')}
         </SettingRow>
@@ -128,37 +253,11 @@ function OrderRules() {
         >
           {scope('sell')}
         </SettingRow>
-        <SettingRow
-          label="매수 가능 시간"
-          htmlFor="rule-buy-window"
-          description={
-            windowError ??
-            '이 시간에만 매수할 수 있고, 그 외 시간의 새 매수와 매수 정정은 막습니다(한국 시각, 끝 시각 미포함). 매도는 시간과 관계없이 할 수 있습니다. 예) 09:10~11:30'
-          }
-        >
-          <div className="flex items-center gap-1.5">
-            <Input
-              type="time"
-              aria-label="매수 가능 시작 시각"
-              value={hours.start}
-              onChange={(event) => commitWindow({ ...hours, start: event.target.value })}
-              className="h-8 w-34 tabular-nums"
-            />
-            <span className="text-xs text-muted-foreground">~</span>
-            <Input
-              type="time"
-              aria-label="매수 가능 끝 시각"
-              value={hours.end}
-              onChange={(event) => commitWindow({ ...hours, end: event.target.value })}
-              className="h-8 w-34 tabular-nums"
-            />
-            <SettingsSwitch
-              id="rule-buy-window"
-              checked={state.buyWindow.enabled}
-              onCheckedChange={(enabled) => update({ buyWindow: { ...state.buyWindow, enabled } })}
-            />
-          </div>
-        </SettingRow>
+        <BuyHours
+          key={JSON.stringify(state.buyWindow)}
+          window={state.buyWindow}
+          save={(buyWindow) => save({ ...value, buyWindow })}
+        />
       </SettingsGroup>
       <SettingsGroup
         title="피라미딩"
@@ -200,15 +299,15 @@ function OrderRules() {
       </SettingsGroup>
       <SettingsGroup
         title="강제 매도"
-        caption={`앱에서 내는 주문은 위 조건으로 보내기 전에 막으므로 여기서 다시 판정하지 않습니다. 앱 밖 매수는 처음 확인한 순간의 조건(관심종목·시간·추정자산)으로 주문마다 한 번만 판정하므로, 나중에 설정을 바꿔도 지난 매수를 다시 판정하지 않습니다. 매도는 시간대에 맞춰 냅니다. 08:30~15:30은 KRX 시장가, NXT 거래 종목은 프리마켓(08:00~08:50)과 애프터마켓(15:30~20:00)에 하한가 지정가(시장가처럼 매수 호가에 바로 체결), 그 밖의 종목은 15:40~16:00 KRX 장후 시간외종가입니다. 그날 팔지 못한 위반 수량은 다음 거래일 첫 거래 시간에 이어서 팝니다. 매도 가능 종목 조건은 적용하지 않습니다. 신용 매수와 강제 매도를 켜기 전에 확인된 매수는 매도하지 않습니다. PC에서 ATS가 실행 중이고 키움이 연결되어 있어야 동작하며, 켜 두면 평일 08:00~20:00에는 맥이 유휴 상태로 잠들지 않게 합니다(덮개를 닫으면 잠듭니다).`}
+        caption={`앱에서 내는 주문은 위 조건으로 보내기 전에 막으므로 여기서 다시 판정하지 않습니다. 준비된 종목은 외부 주문 시점에 오늘의 명분이 X 또는 미작성일 때도 강제 매도 대상입니다. 이후 변경한 명분은 이전 주문에 적용하지 않습니다. 거래량이나 3분봉 거래대금 자료가 부족하면 해당 조건만 다음 갱신 때 다시 확인합니다. 나중에 바꾼 조건은 지난 매수에 소급하지 않습니다. 매도는 시간대에 맞춰 냅니다. 08:30~15:30은 KRX 시장가, NXT 거래 종목은 프리마켓(08:00~08:50)과 애프터마켓(15:30~20:00)에 하한가 지정가(시장가처럼 매수 호가에 바로 체결), 그 밖의 종목은 15:40~16:00 KRX 장후 시간외종가입니다. 그날 팔지 못한 위반 수량은 다음 거래일 첫 거래 시간에 이어서 팝니다. 매도 가능 종목 조건은 적용하지 않습니다. 신용 매수와 강제 매도를 켜기 전에 확인된 매수는 매도하지 않습니다. PC에서 ATS가 실행 중이고 키움이 연결되어 있어야 동작하며, 켜 두면 평일 08:00~20:00에는 맥이 유휴 상태로 잠들지 않게 합니다(덮개를 닫으면 잠듭니다).`}
       >
         <SettingRow
           label="원칙 위반 매수 강제 매도"
           htmlFor="rule-force-sell"
           description={
-            state.forceSell.enabled && !forceSellActive(value)
-              ? '매수 가능 종목, 매수 가능 시간, 피라미딩 중 하나 이상을 켜야 동작합니다.'
-              : '폰·HTS 등 앱 밖에서 낸 매수는 미리 막을 수 없으므로 10초마다 확인해 즉시 매도합니다(정규장은 시장가, 프리·애프터마켓은 바로 체결되는 지정가). 매수 시점(주문 시각)에 매수 가능 시간 밖이었거나 매수 가능 종목이 아니었으면 산 수량 전부를, 1회 매수 한도(피라미딩)를 넘었으면 넘은 수량만 매도합니다. 규칙대로 산 종목은 시간이 지나거나 다음 날이 되어도 매도하지 않습니다.'
+            state.forceSell.enabled && !forceSellActive(value, hasReady)
+              ? '준비된 종목을 등록하거나 매수 범위·시간·피라미딩을 설정하면 동작합니다.'
+              : '폰·HTS 등 앱 밖에서 낸 매수는 미리 막을 수 없으므로 10초마다 확인해 즉시 매도합니다(정규장은 시장가, 프리·애프터마켓은 바로 체결되는 지정가). 매수 시점(주문 시각)에 매수 가능 시간·종목 범위를 벗어나거나 준비된 종목의 오늘 명분이 O가 아니거나 켜 둔 거래 기준을 지키지 않으면 해당 주문의 체결분을, 1회 매수 한도(피라미딩)를 넘었으면 넘은 수량만 매도합니다. 규칙대로 산 종목은 시간이 지나거나 다음 날이 되어도 매도하지 않습니다.'
           }
         >
           <SettingsSwitch
@@ -280,7 +379,9 @@ function ForceSellToday() {
                 {check.violation
                   ? check.violation.code === 'BUY_OUTSIDE_WINDOW'
                     ? '매수 가능 시간 밖'
-                    : '매수 가능 종목 아님'
+                    : check.violation.code === 'SYMBOL_NOT_ALLOWED'
+                      ? '매수 가능 종목 아님'
+                      : check.violation.message.replace(/^매매원칙 위반: /, '')
                   : `1회 매수 한도 ${(check.cap ?? 0).toLocaleString('ko-KR')}원 초과 ${check.excess}주`}
                 {check.enforced ? ' · 강제 매도 대상' : ` · ${check.note ?? '매도 안 함'}`}
               </li>

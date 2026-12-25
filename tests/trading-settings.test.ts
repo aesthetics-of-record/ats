@@ -5,12 +5,31 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { TradingSettingsService } from '../src/main/trading-settings.ts'
 import {
+  automaticOrderQuantity,
+  buildBuyWindow,
   buyLimitAmount,
+  buyPeriods,
   DEFAULT_TRADING_SETTINGS,
   orderRuleViolation,
   parseTradingSettings,
   tradingRuleLines,
 } from '../src/shared/trading-settings.ts'
+
+test('auto quantity uses total assets at one percentage point below the strategy rate, floors by price and respects the asset cap', () => {
+  const shares = automaticOrderQuantity
+  assert.equal(shares(10_000_000, 12, 1_200_000n, '10000'), '110')
+  assert.equal(shares(9_200_000, 12, 1_200_000n, '100900'), '10')
+  assert.equal(shares(9_200_000, 12, 1_200_000n, '101900'), '9')
+  assert.equal(shares(1_000_000, 12.1, 200_000n, '1000'), '111')
+  assert.equal(shares(10_000_000, 12, 99_999n, '10000'), '9')
+  assert.equal(shares(1_000, 12, 120n, '111'), '0')
+  for (const percent of [0.1, 1]) assert.equal(shares(1_000_000, percent, 10_000n, '10'), '0')
+  for (const totalAssets of [-200, 0]) assert.equal(shares(totalAssets, 12, 100n, '10'), '0')
+  for (const totalAssets of [undefined, null, Number.NaN])
+    assert.equal(shares(totalAssets, 12, 100n, '10'), '')
+  assert.equal(shares(1_000_000, 12, undefined, '10'), '')
+  assert.equal(shares(1_000_000, 12, 120_000n, '0'), '')
+})
 
 test('strategy settings validate the pyramiding ratio and order confirmation', () => {
   assert.deepEqual(parseTradingSettings(DEFAULT_TRADING_SETTINGS), DEFAULT_TRADING_SETTINGS)
@@ -48,6 +67,50 @@ test('strategy settings persist, and a damaged file falls back to safe defaults'
   await damaged.initialize()
   assert.deepEqual(damaged.snapshot().pyramiding, DEFAULT_TRADING_SETTINGS.pyramiding)
   assert.ok((await readdir(directory)).some((name) => name.includes('.damaged-')))
+})
+
+test('multiple KST buy periods keep gaps closed, sort by time and survive reload', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'ats-hours-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const file = join(directory, 'trading-settings.json')
+  const morning = { start: '09:00', end: '10:30' }
+  const afternoon = { start: '15:00', end: '15:20' }
+  const late = { start: '15:20', end: '15:25' }
+  const service = new TradingSettingsService(file)
+  await service.initialize()
+  const buyWindow = { enabled: true, ...afternoon, additional: [late, morning] }
+  await service.update({ ...DEFAULT_TRADING_SETTINGS, buyWindow })
+  const restored = new TradingSettingsService(file)
+  await restored.initialize()
+  const settings = restored.snapshot()
+  assert.deepEqual(buyPeriods(settings.buyWindow), [morning, afternoon, late])
+  const reason = (clock: string, side: 'buy' | 'sell' = 'buy') =>
+    orderRuleViolation(settings, side, '005930', undefined, Date.parse(`2026-12-21T${clock}+09:00`))
+  for (const clock of ['09:00:00', '10:29:59', '15:00:00', '15:19:59', '15:20:00', '15:24:59'])
+    assert.equal(reason(clock), undefined, clock)
+  for (const clock of ['08:59:59', '10:30:00', '14:59:59', '15:25:00']) {
+    assert.equal(reason(clock)?.code, 'BUY_OUTSIDE_WINDOW', clock)
+    assert.equal(reason(clock, 'sell'), undefined, clock)
+    assert.match(reason(clock)?.message ?? '', /09:00~10:30, 15:00~15:20, 15:20~15:25/)
+  }
+  assert.match(tradingRuleLines(settings).join(' '), /09:00~10:30, 15:00~15:20, 15:20~15:25/)
+  for (const additional of [
+    null,
+    'bad',
+    {},
+    [null],
+    [{ start: '', end: '15:00' }],
+    [{ start: '12:00', end: '11:59' }],
+    [{ start: '15:10', end: '16:00' }],
+    [afternoon],
+  ]) {
+    await assert.rejects(restored.update({ ...settings, buyWindow: { ...buyWindow, additional } }))
+    assert.deepEqual(restored.snapshot(), settings)
+  }
+  assert.throws(() => buildBuyWindow(true, []))
+  assert.deepEqual(buildBuyWindow(true, [afternoon]), { enabled: true, ...afternoon })
+  settings.buyWindow.enabled = false
+  assert.equal(reason('14:59:59'), undefined)
 })
 
 test('order rules: older files get defaults, scopes and buy windows are validated', () => {
@@ -105,7 +168,13 @@ test('the old buy blackout becomes the equivalent buy window when one exists', (
 })
 
 test('order rules block symbols outside the chosen scope and buys outside the buy window', () => {
-  const watch = { stocks: ['005930', '035720'], ready: ['035720'], candidates: ['000660'] }
+  const watch = {
+    stocks: ['005930', '035720'],
+    ready: ['035720'],
+    rationaleAt: () => 'O' as const,
+    candidates: ['000660'],
+    readyBuy: () => ({ status: 'passed' as const, reason: '충족' }),
+  }
   const at = (clock: string) => Date.parse(`2026-11-27T${clock}:00+09:00`)
   const rules = {
     symbols: { buy: 'watchlist', sell: 'watchlist-candidates' },
@@ -163,7 +232,13 @@ test('order rules block symbols outside the chosen scope and buys outside the bu
 })
 
 test('"ready only" lets orders through for the ready list alone', () => {
-  const watch = { stocks: ['005930', '035720'], ready: ['035720'], candidates: ['000660'] }
+  const watch = {
+    stocks: ['005930', '035720'],
+    ready: ['035720'],
+    rationaleAt: () => 'O' as const,
+    candidates: ['000660'],
+    readyBuy: () => ({ status: 'passed' as const, reason: '충족' }),
+  }
   const at = Date.parse('2026-11-27T10:00:00+09:00')
   const rules = {
     symbols: { buy: 'ready', sell: 'watchlist' },

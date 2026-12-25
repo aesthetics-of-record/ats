@@ -23,6 +23,7 @@ import type { OrderReceipt } from '../src/shared/orders.ts'
 import {
   DEFAULT_TRADING_SETTINGS,
   type TradingSettingsInput,
+  type WatchScope,
 } from '../src/shared/trading-settings.ts'
 
 const at = (clock: string, day = '2026-11-27') => Date.parse(`${day}T${clock}+09:00`)
@@ -96,6 +97,24 @@ const enforced = (symbol: string, orderNumber: string): BuyCheck => ({
   source: 'external',
   enforced: true,
   violation: { code: 'BUY_OUTSIDE_WINDOW', message: '' },
+})
+
+test('external buys inside a second buy period do not trigger a forced sale', () => {
+  const settings = rules({
+    buyWindow: {
+      enabled: true,
+      start: '09:00',
+      end: '10:00',
+      additional: [{ start: '15:00', end: '15:20' }],
+    },
+  })
+  const watch = { stocks: ['005930'], ready: [], candidates: [] }
+  const violation = (time: string) =>
+    judgeBuy(trade('1', '005930', 'buy', time, 5), settings, watch, undefined)?.violation?.code
+  assert.equal(violation('145959'), 'BUY_OUTSIDE_WINDOW')
+  assert.equal(violation('150000'), undefined)
+  assert.equal(violation('151959'), undefined)
+  assert.equal(violation('152000'), 'BUY_OUTSIDE_WINDOW')
 })
 
 test('a buy is judged at its order time against the window and the buy scope', () => {
@@ -201,7 +220,7 @@ interface Harness {
   nxt: Set<string>
   setNow: (value: number) => void
   settings: TradingSettingsInput
-  watch: { stocks: string[]; ready: string[]; candidates: string[] } | undefined
+  watch: WatchScope | undefined
   receipt: (symbol: string) => OrderReceipt | Error
   /** Order numbers ATS sent itself, and whether one is being sent. */
   fromApp: Set<string>
@@ -550,4 +569,186 @@ test('a manual sell before the guard runs closes carried shares, and turning it 
   )
   h2.setNow(at('08:40:00', '2026-11-30'))
   assert.equal(h2.guard.snapshot().carried, undefined)
+})
+
+test('daily eligibility guards only new outside cash buys, waits for data, and keeps its verdict across restarts', async (t) => {
+  const h = await harness(t, at('09:30:10'))
+  h.settings = { ...structuredClone(DEFAULT_TRADING_SETTINGS), forceSell: { enabled: true } }
+  let status: 'pending' | 'below' | 'passed' = 'pending'
+  const code = '005930'
+  h.watch = {
+    stocks: [code],
+    ready: [code],
+    rationaleAt: () => 'O' as const,
+    candidates: [],
+    readySince: { [code]: new Date(at('09:25:00')).toISOString() },
+    readyBuy: () => ({ status, reason: '거래대금' }),
+  }
+  h.fromApp.add('4')
+  const trades = [
+    trade('1', code, 'buy', '093000', 3),
+    trade('2', code, 'buy', '092455', 5),
+    trade('3', code, 'buy', '092930', 5, '매수신용'),
+    trade('4', code, 'buy', '092955', 1),
+    trade('5', '000660', 'buy', '092955', 2),
+  ]
+  const check = async (clock: string) => {
+    h.setNow(at(clock))
+    await h.guard.check(account(at(clock), trades, [holding(code, 64), holding('000660', 2)]))
+  }
+  await check('09:30:10')
+  assert.equal(h.guard.snapshot().checks['1'].pendingReady, true)
+  assert.match(h.guard.snapshot().waiting ?? '', /자료/)
+  assert.equal(h.guard.snapshot().checks['2'].violation, undefined)
+  assert.equal(h.guard.snapshot().checks['3'].enforced, false)
+  assert.equal(h.guard.snapshot().checks['4'].source, 'app')
+  assert.equal(h.guard.snapshot().checks['5'].violation, undefined)
+  assert.deepEqual(h.sells, [])
+  status = 'below'
+  h.watch.readyBuy = () => ({ status, reason: '거래대금', belowAsOf: '20261127092959' })
+  await check('09:30:15')
+  assert.equal(h.guard.snapshot().checks['1'].pendingReady, true)
+  assert.deepEqual(h.sells, [])
+  h.watch.readyBuy = () => ({ status, reason: '거래대금', belowAsOf: '20261127093019' })
+  await check('09:30:20')
+  assert.equal(h.guard.snapshot().checks['1'].violation?.code, 'READY_BUY_REQUIRED')
+  assert.deepEqual(h.sells, [{ symbol: code, quantity: 3 }])
+  status = 'passed'
+  trades.push(trade('99', code, 'sell', '093022', 3), trade('6', code, 'buy', '093025', 10))
+  await check('09:30:30')
+  assert.equal(h.guard.snapshot().checks['6'].violation, undefined)
+  await h.restart()
+  status = 'below'
+  await check('09:30:40')
+  assert.equal(h.guard.snapshot().checks['1'].violation?.code, 'READY_BUY_REQUIRED')
+  assert.equal(h.guard.snapshot().checks['6'].violation, undefined)
+  assert.deepEqual(h.sells, [{ symbol: code, quantity: 3 }])
+})
+
+test('an unset daily limit blocks an outside buy, without overriding the force-sell switch or existing violations', async (t) => {
+  const h = await harness(t, at('09:30:10'))
+  const code = '005930'
+  h.watch = {
+    stocks: [code],
+    ready: [code],
+    rationaleAt: () => 'O' as const,
+    candidates: [],
+    readyBuy: () => ({ status: 'unset', reason: '설정 필요' }),
+  }
+  h.settings = rules({ forceSell: { enabled: false } })
+  const trades = [trade('11', code, 'buy', '093000', 2)]
+  await h.guard.check(account(at('09:30:10'), trades, [holding(code, 2)]))
+  assert.equal(h.guard.snapshot().checks['11'].violation?.code, 'READY_BUY_REQUIRED')
+  assert.equal(h.guard.snapshot().checks['11'].enforced, false)
+  h.settings = rules()
+  h.setNow(at('09:30:20'))
+  trades.push(trade('12', code, 'buy', '093015', 4))
+  await h.guard.check(account(at('09:30:20'), trades, [holding(code, 6)]))
+  assert.deepEqual(h.sells, [{ symbol: code, quantity: 4 }])
+  h.watch.readyBuy = () => ({ status: 'pending', reason: '자료 대기' })
+  assert.equal(
+    judgeBuy(trade('13', code, 'buy', '104500', 1), h.settings, h.watch, 10000)?.violation?.code,
+    'BUY_OUTSIDE_WINDOW',
+  )
+})
+
+test('pending turnover still enforces the original buy cap and a later shortfall only sells the remaining shares', async (t) => {
+  const h = await harness(t, at('09:30:05'))
+  const code = '005930'
+  h.settings = rules({ pyramiding: { enabled: true, maxBuyPercent: 25 } })
+  h.watch = {
+    stocks: [code],
+    ready: [code],
+    rationaleAt: () => 'O' as const,
+    candidates: [],
+    readyBuy: () => ({ status: 'pending', reason: '자료 대기' }),
+  }
+  const buy = { ...trade('1', code, 'buy', '093000', 30), filledPrice: 100_000 }
+  await h.guard.check(account(at('09:30:05'), [buy], [holding(code, 80)]))
+  assert.equal(h.guard.snapshot().checks['1'].pendingReady, true)
+  assert.equal(h.guard.snapshot().checks['1'].violation, undefined)
+  assert.deepEqual(h.sells, [{ symbol: code, quantity: 5 }])
+  h.setNow(at('09:31:10'))
+  await h.restart()
+  h.watch.readyBuy = () => ({ status: 'below', reason: '당일 미달' })
+  h.settings = rules({ pyramiding: { enabled: true, maxBuyPercent: 10 } })
+  await h.guard.check(
+    account(at('09:31:10'), [buy, trade('99', code, 'sell', '093008', 5)], [holding(code, 75)]),
+  )
+  const check = h.guard.snapshot().checks['1']
+  assert.equal(check.pendingReady, undefined)
+  assert.equal(check.cap, 2_500_000)
+  assert.equal(check.violation?.code, 'READY_BUY_REQUIRED')
+  assert.deepEqual(h.sells, [
+    { symbol: code, quantity: 5 },
+    { symbol: code, quantity: 25 },
+  ])
+})
+
+test('disabling turnover does not force a sale and still enforces the time window and cap', () => {
+  const code = '005930'
+  const watch = {
+    ready: [code],
+    rationaleAt: () => 'O' as const,
+    stocks: [code],
+    candidates: [],
+    readyBuy: () => ({ status: 'disabled' as const, reason: '꺼짐' }),
+  }
+  const allowed = judgeBuy(trade('1', code, 'buy', '093000', 3), rules(), watch, 10000)
+  assert.equal(allowed?.enforced, false)
+  assert.equal(allowed?.violation, undefined)
+  assert.equal(allowed?.pendingReady, undefined)
+  assert.equal(
+    judgeBuy(trade('2', code, 'buy', '103000', 3), rules(), watch, 10000)?.violation?.code,
+    'BUY_OUTSIDE_WINDOW',
+  )
+  assert.equal(
+    judgeBuy(
+      trade('3', code, 'buy', '093000', 3),
+      rules({ pyramiding: { enabled: true, maxBuyPercent: 10 } }),
+      watch,
+      10000,
+    )?.cap,
+    1000,
+  )
+})
+
+test('daily rationale applies independently of volume limits only to new external cash buys at order time', async (t) => {
+  const h = await harness(t, at('09:30:10'))
+  const symbol = '005930'
+  h.settings = { ...structuredClone(DEFAULT_TRADING_SETTINGS), forceSell: { enabled: true } }
+  h.watch = {
+    stocks: [symbol],
+    ready: [symbol],
+    candidates: [],
+    readyBuy: () => ({ status: 'disabled', reason: '꺼짐' }),
+    rationaleAt: (_code, time) => {
+      if (time === '20261127092000') return 'prior'
+      if (time === '20261127092500') return 'O'
+      if (time === '20261127092600') return 'X'
+      return undefined
+    },
+  }
+  h.fromApp.add('6')
+  const trades = [
+    trade('1', symbol, 'buy', '092000', 9),
+    trade('2', symbol, 'buy', '092500', 7),
+    trade('3', symbol, 'buy', '092600', 3),
+    trade('4', symbol, 'buy', '092700', 2),
+    trade('5', symbol, 'buy', '092800', 4, '매수신용'),
+    trade('6', symbol, 'buy', '092900', 8),
+  ]
+  await h.guard.check(account(at('09:30:10'), trades, [holding(symbol, 50)]))
+  assert.deepEqual(h.sells, [{ symbol, quantity: 5 }])
+  assert.match(h.guard.snapshot().checks['3'].violation?.message ?? '', /명분 X/)
+  assert.match(h.guard.snapshot().checks['4'].violation?.message ?? '', /미작성/)
+  assert.equal(h.guard.snapshot().checks['1'].violation, undefined)
+  assert.equal(h.guard.snapshot().checks['2'].violation, undefined)
+  assert.equal(h.guard.snapshot().checks['5'].enforced, false)
+  assert.equal(h.guard.snapshot().checks['6'].source, 'app')
+  assert.equal(
+    judgeBuy(trades[3], { ...h.settings, forceSell: { enabled: false } }, h.watch, 0, '20261127')
+      ?.enforced,
+    false,
+  )
 })
